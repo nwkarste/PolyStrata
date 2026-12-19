@@ -1,0 +1,142 @@
+"""A replayed thinking block is spliced back as the original token ids this server wrote it with (not
+re-tokenized), so the KV prefix does not diverge at the block and later turns do not re-read it.
+
+    python -m unittest serve.test_thinking_token_replay -v
+"""
+import threading
+import unittest
+from pathlib import Path
+
+from serve.frontend import ChatTemplate, openai_to_messages
+from serve.server import ByteTokenizer, MockEngine, Service
+
+ROOT = Path(__file__).resolve().parents[1]
+CHAT = [
+    {"role": "user", "content": "Think of a number."},
+    {"role": "assistant", "reasoning_content": "The number is 42.", "content": "42"},
+    {"role": "user", "content": "Goodbye."},
+]
+
+
+class ThinkByteTokenizer(ByteTokenizer):
+    """ByteTokenizer with the think markers as single special tokens (as the real Qwen4 tokenizer has them),
+    so the thinking-token splice can be exercised.  Plain ByteTokenizer encodes them as bytes, where the splice
+    is (correctly) a no-op."""
+    SPECIALS = list(ByteTokenizer.SPECIALS) + [
+        chr(60) + "think" + chr(62),        # 
+        chr(60) + "/think" + chr(62),       # 
+    ]
+
+
+def thinking_block(svc, ids):
+    """The ids between the first  and the  that follows it."""
+    open_id, close_id = svc._think_marker_ids()
+    o = ids.index(open_id)
+    c = ids.index(close_id, o + 1)
+    return ids[o + 1:c]
+
+
+def make_service():
+    tok = ThinkByteTokenizer()
+    svc = Service(MockEngine(tok, ""), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+    svc.preserve_thinking = True
+    return svc, tok
+
+
+class Splice(unittest.TestCase):
+    def setUp(self):
+        self.svc, self.tok = make_service()
+
+    def encode(self, messages):
+        m, tools, kwargs = openai_to_messages({"messages": messages})
+        return self.svc.encode_prompt(m, tools, kwargs)
+
+    def test_splice_uses_stored_tokens(self):
+        stored = [10, 20, 30, 40]                       # deliberately not the byte encoding of the text
+        self.svc.thinking_tokens_memory["The number is 42."] = stored
+        self.assertEqual(thinking_block(self.svc, self.encode(CHAT)), stored)
+
+    def test_no_stored_tokens_keeps_retokenized(self):
+        # the template renders the block as \n + reasoning + \n
+        ids = self.encode(CHAT)
+        self.assertEqual(thinking_block(self.svc, ids), self.tok.encode("\nThe number is 42.\n"))
+
+    def test_two_blocks_spliced_in_order(self):
+        chat = [
+            {"role": "user", "content": "First."},
+            {"role": "assistant", "reasoning_content": "alpha", "content": "a"},
+            {"role": "user", "content": "Second."},
+            {"role": "assistant", "reasoning_content": "beta", "content": "b"},
+            {"role": "user", "content": "Bye."},
+        ]
+        self.svc.thinking_tokens_memory["alpha"] = [1, 2]
+        self.svc.thinking_tokens_memory["beta"] = [3, 4]
+        ids = self.encode(chat)
+        open_id, close_id = self.svc._think_marker_ids()
+        o1 = ids.index(open_id)
+        c1 = ids.index(close_id, o1 + 1)
+        o2 = ids.index(open_id, c1 + 1)
+        c2 = ids.index(close_id, o2 + 1)
+        self.assertEqual(ids[o1 + 1:c1], [1, 2])
+        self.assertEqual(ids[o2 + 1:c2], [3, 4])
+
+    def test_unknown_thinking_is_left_alone(self):
+        chat = [
+            {"role": "user", "content": "First."},
+            {"role": "assistant", "reasoning_content": "gamma", "content": "g"},
+            {"role": "user", "content": "Bye."},
+        ]
+        self.svc.thinking_tokens_memory["alpha"] = [1, 2]      # a different text: no match
+        ids = self.encode(chat)
+        self.assertEqual(thinking_block(self.svc, ids), self.tok.encode("\ngamma\n"))
+
+    def test_plain_byte_tokenizer_is_a_noop(self):
+        # the real tokenizer's markers are single tokens; a tokenizer without them cannot be spliced exactly
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, ""), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.preserve_thinking = True
+        svc.thinking_tokens_memory["The number is 42."] = [10, 20, 30, 40]
+        self.assertIsNone(svc._think_marker_ids())
+        m, tools, kwargs = openai_to_messages({"messages": CHAT})
+        ids = svc.encode_prompt(m, tools, kwargs)
+        self.assertEqual(ids, tok.encode(svc.render_prompt(m, tools, kwargs), parse_special=True))
+
+
+class Capture(unittest.TestCase):
+    """run() keeps a reply's original thinking tokens by its text (thinking_tokens_memory)."""
+
+    def setUp(self):
+        self.tok = ThinkByteTokenizer()
+        close = chr(60) + "/think" + chr(62)
+        # the reply thinks "\nThe number is 42.\n" (the template's newlines) then answers "42"
+        self.svc = Service(MockEngine(self.tok, "\nThe number is 42.\n" + close + "\n\n42"), self.tok,
+                           ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc.preserve_thinking = True
+
+    def answer(self, messages):
+        ids, thinking, max_new = self.svc.prepare(messages, None, {}, 64)
+        done = None
+        for kind, payload in self.svc.run(ids, thinking, None, max_new, {}, threading.Event()):
+            if kind == "done":
+                done = payload
+        return done
+
+    def test_the_done_payload_carries_the_ids(self):
+        done = self.answer([CHAT[0]])
+        self.assertEqual(done["reasoning_token_ids"], self.tok.encode("\nThe number is 42.\n"))
+
+    def test_the_memory_is_populated(self):
+        self.answer([CHAT[0]])
+        # keyed by the joined reasoning text (the thinking, sans the template's newlines)
+        self.assertEqual(self.svc.thinking_tokens_memory.get("The number is 42."),
+                         self.tok.encode("\nThe number is 42.\n"))
+
+    def test_memory_is_bounded(self):
+        for i in range(600):
+            self.svc.remember_reasoning(f"answer {i}", f"thought {i}", [i])
+        self.assertEqual(len(self.svc.thinking_tokens_memory), 512)
+        self.assertNotIn("answer 0", self.svc.thinking_tokens_memory)
+
+
+if __name__ == "__main__":
+    unittest.main()

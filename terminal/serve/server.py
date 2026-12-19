@@ -6659,6 +6659,12 @@ class Service:
         self.truncate_middle = False                  # opt-in: keep a prompt's beginning and ending when it will not fit
         self.preserve_thinking = False                # #25 (opt-in): earlier turns keep their thinking in the prompt
         self.reasoning_memory: collections.OrderedDict[str, str] = collections.OrderedDict()   # remember_reasoning()
+        # An answer's thinking, by its text, as the ORIGINAL token ids the engine wrote it with.
+        # A client that sends the thinking back (pi's OpenAI `reasoning` replay, the chat page) is re-tokenized
+        # through the template, which is not token-identical: the KV prefix diverges at the thinking block and
+        # every later turn re-reads it.  Storing the ids and splicing them back in encode_prompt() makes the
+        # replayed thinking round-trip exactly.  Same keying and 512 cap as reasoning_memory.
+        self.thinking_tokens_memory: collections.OrderedDict[str, list[int]] = collections.OrderedDict()
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
@@ -9047,6 +9053,79 @@ class Service:
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
+    @staticmethod
+    def _message_text(m) -> str:
+        """A message's text the way the template's render_content joins it (text parts only), for the
+        tool-result test in _rendered_thinking_flags()."""
+        content = m.get("content")
+        if content is None:
+            return ""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, (list, tuple)):
+            return "".join(item.get("text") or "" for item in content
+                           if isinstance(item, dict) and "text" in item)
+        return str(content)
+
+    def _rendered_thinking_flags(self, messages, kwargs) -> list[bool]:
+        """Per message, whether the template renders a  /  thinking block for it (mirroring chat_template.jinja):
+        an assistant message with non-empty reasoning_content, kept when preserve_thinking is on or the message is
+        after the last real user query."""
+        n = len(messages)
+        last_query_index = n - 1
+        multi_step_tool = True
+        for i in range(n - 1, -1, -1):
+            m = messages[i]
+            if multi_step_tool and m.get("role") == "user":
+                content = self._message_text(m).strip()
+                if not (content.startswith("<think>") and content.endswith("</think>")):
+                    multi_step_tool = False
+                    last_query_index = i
+        preserve = self.preserve_thinking and kwargs.get("preserve_thinking") is not False
+        flags = []
+        for i, m in enumerate(messages):
+            if m.get("role") != "assistant":
+                flags.append(False)
+                continue
+            rc = m.get("reasoning_content")
+            flags.append(isinstance(rc, str) and rc.strip() != "" and (preserve or i > last_query_index))
+        return flags
+
+    def _splice_thinking_tokens(self, messages, tools, kwargs, ids: list[int]) -> list[int]:
+        """Replace each rendered thinking block's re-tokenized ids with the original ids this server stored for it
+        (thinking_tokens_memory), so a replayed thinking block is token-identical to the one generated and the KV
+        prefix does not diverge at it.  Blocks without stored ids (a thinking this server never wrote) are left as
+        re-tokenized.  A no-op when the think markers are not single tokens or nothing is stored."""
+        markers = self._think_marker_ids()
+        if markers is None or not self.thinking_tokens_memory:
+            return ids
+        open_id, close_id = markers
+        flags = self._rendered_thinking_flags(messages, kwargs)
+        out: list[int] = []
+        pos = 0
+        for i, m in enumerate(messages):
+            if not flags[i]:
+                continue
+            key = m.get("reasoning_content").strip()
+            stored = self.thinking_tokens_memory.get(key)
+            try:
+                o = ids.index(open_id, pos)
+            except ValueError:                        # no block left for this message: keep the rest verbatim
+                out.extend(ids[pos:])
+                return out
+            try:
+                c = ids.index(close_id, o + 1)
+            except ValueError:
+                out.extend(ids[pos:])
+                return out
+            out.extend(ids[pos:o])
+            out.append(open_id)
+            out.extend(stored if stored is not None else ids[o + 1:c])
+            out.append(close_id)
+            pos = c + 1
+        out.extend(ids[pos:])
+        return out
+
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
@@ -9055,27 +9134,31 @@ class Service:
         prompts without adding or replacing one."""
         exact_key = (self._prompt_cache_scope(), _freeze_val(messages), _freeze_val(tools), _freeze_val(kwargs),
                      bool(self.effort_end), bool(self.preserve_thinking))
-        with self._prompt_cache_lock:
+        ids = None
+        with self._prompt_cache_lock:                     # _tpl_cache_put takes this same (non-reentrant) lock: stay out
             hit = self._exact_prompt_cache.get(exact_key)
             if hit is not None:
                 self._exact_prompt_cache.move_to_end(exact_key)
                 if self.prompts is not None:
                     self.prompts.last_reused = hit[1]
-                return list(hit[0])
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals,
-                                                            keep_tool_wrap=not self.qwen4)
-        prompt = self.render_prompt(marked, marked_tools, kwargs)
-        plain = ()
-        if changed:
-            prompt, plain = unmark_think_literals(prompt, self.literals)
-        if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
-            ids = self.prompts.encode(prompt, plain, store)
-        else:
-            ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
-                self.tok.encode(prompt, parse_special=True)
-        if store:
-            self._tpl_cache_put(self._exact_prompt_cache, exact_key, (list(ids), len(prompt)))
-        return ids
+                ids = list(hit[0])
+        if ids is None:
+            marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals,
+                                                                keep_tool_wrap=not self.qwen4)
+            prompt = self.render_prompt(marked, marked_tools, kwargs)
+            plain = ()
+            if changed:
+                prompt, plain = unmark_think_literals(prompt, self.literals)
+            if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
+                ids = self.prompts.encode(prompt, plain, store)
+            else:
+                ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
+                    self.tok.encode(prompt, parse_special=True)
+            if store:
+                self._tpl_cache_put(self._exact_prompt_cache, exact_key, (list(ids), len(prompt)))
+        # The cache keeps the re-tokenized ids; a replayed thinking block is spliced to its original ids on every
+        # call (the store it reads, thinking_tokens_memory, is server state the cache key does not cover).
+        return self._splice_thinking_tokens(messages, tools, kwargs, ids)
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
@@ -9726,19 +9809,24 @@ class Service:
             if not self.preserve_thinking:
                 yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred)
                 return
-            reasoning, text = [], []
+            reasoning, text, reasoning_ids = [], [], None
             for kind, payload in self._run(ids, thinking, tools, max_new, sampling, cancel, force, declared_only, deferred):
                 if kind == "event" and payload.kind in ("reasoning", "content"):
                     (reasoning if payload.kind == "reasoning" else text).append(payload.text or "")
+                elif kind == "done":
+                    reasoning_ids = payload.get("reasoning_token_ids")
                 yield kind, payload
-            self.remember_reasoning("".join(text), "".join(reasoning))
+            self.remember_reasoning("".join(text), "".join(reasoning), reasoning_ids)
         finally:
             if ka is not None:
                 ka.release()
 
-    def remember_reasoning(self, text: str, reasoning: str):
+    def remember_reasoning(self, text: str, reasoning: str, reasoning_ids: list[int] | None = None):
         """#25: an answer's thinking, by its text, for a client that sends the answer back without it (the chat page,
-        Open WebUI and VS Code's Copilot do): restore_reasoning() puts it back.  The last 512 answers with text."""
+        Open WebUI and VS Code's Copilot do): restore_reasoning() puts it back.  The last 512 answers with text.
+        `reasoning_ids` (the reply's original thinking tokens, between its  and ) is kept by the THINKING text
+        (not the answer text) so encode_prompt() can splice the exact ids back into a replayed thinking block,
+        which the client sends as reasoning_content."""
         key, reasoning = text.strip(), reasoning.strip()
         if not key or not reasoning:
             return
@@ -9746,6 +9834,11 @@ class Service:
         self.reasoning_memory.move_to_end(key)
         while len(self.reasoning_memory) > 512:
             self.reasoning_memory.popitem(last=False)
+        if reasoning_ids:
+            self.thinking_tokens_memory[reasoning] = list(reasoning_ids)
+            self.thinking_tokens_memory.move_to_end(reasoning)
+            while len(self.thinking_tokens_memory) > 512:
+                self.thinking_tokens_memory.popitem(last=False)
 
     def restore_reasoning(self, messages):
         """The earlier answers of `messages` with their thinking where the client left it out and this server wrote
@@ -9757,6 +9850,37 @@ class Service:
                     and text.strip() in self.reasoning_memory):
                 m = {**m, "reasoning_content": self.reasoning_memory[text.strip()]}
             out.append(m)
+        return out
+
+    def _think_marker_ids(self):
+        """The single  /  token ids, or None when the tokenizer has no single-token think markers (then a replay
+        cannot be spliced exactly and falls back to re-tokenization).  The open marker is THINK_END sans its slash
+        (computed, not literal, so it survives this file's handling of the tag)."""
+        open_ids = self.tok.encode(THINK_END[:1] + THINK_END[2:], parse_special=True)
+        close_ids = self.tok.encode(THINK_END, parse_special=True)
+        if len(open_ids) != 1 or len(close_ids) != 1:
+            return None
+        return open_ids[0], close_ids[0]
+
+    def thinking_token_ids(self, raw_ids: list[int], started_in_thinking: bool = False) -> list[int]:
+        """A reply's original thinking tokens: the ids written between the think markers, in generation order
+        (all blocks concatenated, matching the joined reasoning text).  `started_in_thinking` is true when the prompt
+        already opened the thinking block (thinking on), so the reply's first tokens are thinking even though the
+        opening marker is in the prompt, not in `raw_ids`.  Empty when the model's think markers are not single
+        tokens (then a replay cannot be spliced exactly and falls back to re-tokenization)."""
+        markers = self._think_marker_ids()
+        if markers is None:
+            return []
+        open_id, close_id = markers
+        out: list[int] = []
+        in_think = bool(started_in_thinking)
+        for t in raw_ids:
+            if t == open_id:
+                in_think = True
+            elif t == close_id:
+                in_think = False
+            elif in_think:
+                out.append(t)
         return out
 
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
@@ -10743,6 +10867,10 @@ class Service:
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n,
                 "reasoning_recoveries": recovery_count}
+        if self.preserve_thinking:
+            # run() keeps these by the reply's text so a replayed thinking block is spliced back as the exact ids;
+            # `thinking` is true when the prompt opened the block, so the reply's first tokens are thinking
+            done["reasoning_token_ids"] = self.thinking_token_ids(raw_ids, thinking)
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
             if finish == "length":
