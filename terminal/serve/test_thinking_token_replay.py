@@ -206,3 +206,36 @@ class OpaqueDetails(unittest.TestCase):
         ids = [0, 1, 2, -1]
         blob = self.svc._encode_thinking_details(ids)
         self.assertEqual(self.svc._decode_thinking_details(blob), ids)
+
+    def test_decode_reasoning_details_renders_and_splices(self):
+        """The live failure mode: a client replaying thinking as an opaque reasoning_details blob (pi) sends no
+        reasoning_content; the server decodes the blob, renders the block and reinstalls the exact ids."""
+        ids = [9, 18, 36, 72]                          # arbitrary non-special ids the blob carries
+        rd = [{"type": "reasoning.encrypted", "data": self.svc._encode_thinking_details(ids)}]
+        chat = [
+            {"role": "user", "content": "Think of a number."},
+            {"role": "assistant", "content": "42", "reasoning_details": rd},
+            {"role": "user", "content": "Goodbye."},
+        ]
+        m, tools, kwargs = openai_to_messages({"messages": chat})
+        ids_out = self.svc.encode_prompt(m, tools, kwargs)
+        # the thinking block was rendered (not absent) and re-spliced to the blob's exact ids
+        self.assertEqual(thinking_block(self.svc, ids_out), ids)
+
+    def test_decode_reasoning_details_leaves_text_messages_untouched(self):
+        """An assistant message that carries reasoning_content is not re-decoded or doubled."""
+        chat = [
+            {"role": "user", "content": "Think of a number."},
+            {"role": "assistant", "reasoning_content": "The number is 42.", "content": "42"},
+            {"role": "user", "content": "Goodbye."},
+        ]
+        m, tools, kwargs = openai_to_messages({"messages": chat})
+        ids_out = self.svc.encode_prompt(m, tools, kwargs)
+        self.assertEqual(thinking_block(self.svc, ids_out), self.tok.encode("\nThe number is 42.\n"))
+
+    def test_decode_reasoning_details_does_not_mutate_input(self):
+        rd = [{"type": "reasoning.encrypted", "data": self.svc._encode_thinking_details([1, 2, 3])}]
+        m = {"role": "assistant", "content": "42", "reasoning_details": rd}
+        out = self.svc._decode_reasoning_details_messages([m])
+        self.assertIsNot(out[0], m)
+        self.assertNotIn("reasoning_content", m)

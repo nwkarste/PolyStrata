@@ -9129,12 +9129,35 @@ class Service:
         out.extend(ids[pos:])
         return out
 
+    def _decode_reasoning_details_messages(self, messages) -> list[dict]:
+        """A client that replays a thinking block as an opaque reasoning_details blob (pi) sends no
+        reasoning_content: decode the blob's ids back to text so the chat template renders the thinking block and
+        _splice_thinking_tokens() can reinstall the exact ids.  A no-op for any message that already carries
+        reasoning_content (or whose blob cannot be decoded)."""
+        out = []
+        for m in messages:
+            if m.get("role") != "assistant" or m.get("reasoning_content"):
+                out.append(m)
+                continue
+            ids = self._thinking_ids_from_message(m)
+            if not ids:
+                out.append(m)
+                continue
+            try:
+                text = self.tok.decode(ids) or ""
+            except Exception:
+                out.append(m)
+                continue
+            out.append(dict(m, reasoning_content=text) if text.strip() else m)
+        return out
+
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
+        messages = self._decode_reasoning_details_messages(messages)
         exact_key = (self._prompt_cache_scope(), _freeze_val(messages), _freeze_val(tools), _freeze_val(kwargs),
                      bool(self.effort_end), bool(self.preserve_thinking))
         ids = None
