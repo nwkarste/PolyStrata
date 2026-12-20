@@ -140,3 +140,69 @@ class Capture(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OpaqueDetails(unittest.TestCase):
+    """The opaque replay: pi replays reasoning_details verbatim; the splice uses them."""
+
+    def setUp(self):
+        self.svc, self.tok = make_service()
+
+    def test_encode_decode_roundtrip(self):
+        ids = [248068, 248069, 1, 2, 3, 4, 5]
+        blob = self.svc._encode_thinking_details(ids)
+        self.assertTrue(blob)
+        self.assertEqual(self.svc._decode_thinking_details(blob), ids)
+
+    def test_decode_rejects_garbage(self):
+        self.assertIsNone(self.svc._decode_thinking_details("not base64!!!"))
+        self.assertIsNone(self.svc._decode_thinking_details(""))
+        self.assertIsNone(self.svc._decode_thinking_details("aGk="))       # 2 wrong bytes, not a multiple of 4
+
+    def test_splice_prefers_reasoning_details(self):
+        """An assistant message carrying the opaque blob is spliced by it, not by the text-keyed memory."""
+        ids = [10, 20, 30, 40]
+        rd = [{"type": "reasoning.encrypted", "data": self.svc._encode_thinking_details(ids)}]
+        chat = [
+            {"role": "user", "content": "Think of a number."},
+            {"role": "assistant", "reasoning_content": "The number is 42.", "content": "42",
+             "reasoning_details": rd},
+            {"role": "user", "content": "Goodbye."},
+        ]
+        # the text-keyed memory deliberately holds a DIFFERENT (stale) set: the blob must win
+        self.svc.thinking_tokens_memory["The number is 42."] = [1, 2, 3]
+        m, tools, kwargs = openai_to_messages({"messages": chat})
+        ids_out = self.svc.encode_prompt(m, tools, kwargs)
+        self.assertEqual(thinking_block(self.svc, ids_out), ids)
+
+    def test_reasoning_details_with_missing_ids_falls_back_to_memory(self):
+        """A reasoning_details entry that decodes to nothing falls back to the text-keyed memory."""
+        chat = [
+            {"role": "user", "content": "Think of a number."},
+            {"role": "assistant", "reasoning_content": "The number is 42.", "content": "42",
+             "reasoning_details": [{"type": "reasoning.encrypted", "data": ""}]},
+            {"role": "user", "content": "Goodbye."},
+        ]
+        self.svc.thinking_tokens_memory["The number is 42."] = [7, 8, 9]
+        m, tools, kwargs = openai_to_messages({"messages": chat})
+        ids_out = self.svc.encode_prompt(m, tools, kwargs)
+        self.assertEqual(thinking_block(self.svc, ids_out), [7, 8, 9])
+
+    def test_reasoning_details_unreadable_falls_back_to_retokenize(self):
+        """A reasoning_details entry with a bad blob falls back to re-tokenized ids."""
+        chat = [
+            {"role": "user", "content": "Think of a number."},
+            {"role": "assistant", "reasoning_content": "The number is 42.", "content": "42",
+             "reasoning_details": [{"type": "reasoning.encrypted", "data": "!!not-base64!!"}]},
+            {"role": "user", "content": "Goodbye."},
+        ]
+        m, tools, kwargs = openai_to_messages({"messages": chat})
+        ids_out = self.svc.encode_prompt(m, tools, kwargs)
+        # no memory, no decodable blob: the template's re-tokenized interior is kept
+        self.assertEqual(thinking_block(self.svc, ids_out), self.tok.encode("\nThe number is 42.\n"))
+
+    def test_encode_decode_preserves_negative_and_zero(self):
+        # ids are int32: negative ids (none expected) and zero are preserved
+        ids = [0, 1, 2, -1]
+        blob = self.svc._encode_thinking_details(ids)
+        self.assertEqual(self.svc._decode_thinking_details(blob), ids)

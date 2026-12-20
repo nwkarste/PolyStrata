@@ -163,6 +163,7 @@ def _is_json(text: str) -> bool:
 def openai_collect(chunks) -> dict:
     content, reasoning, by_index, last, mcp = [], [], {}, None, []
     lps = {}                                       # "content" / "reasoning_content" -> logprob entries
+    reasoning_details = None
     for c in chunks:
         if c is None:                              # a heartbeat
             continue
@@ -173,6 +174,8 @@ def openai_collect(chunks) -> dict:
         d = c["choices"][0]["delta"]
         content.append(d.get("content") or "")
         reasoning.append(d.get("reasoning_content") or "")
+        if d.get("reasoning_details"):              # the original thinking tokens, as an opaque encrypted blob
+            reasoning_details = d["reasoning_details"]
         for tc in d.get("tool_calls") or []:       # streamed calls arrive in pieces: merge them by index
             cur = by_index.setdefault(tc.get("index", len(by_index)), {"id": None, "type": "function",
                                                                         "function": {"name": "", "arguments": ""}})
@@ -191,6 +194,8 @@ def openai_collect(chunks) -> dict:
         reasoning = []              # a turn with no </think>: the text is the answer; it is not also reasoning
     if "".join(reasoning):
         msg["reasoning_content"] = "".join(reasoning)
+    if reasoning_details:                          # the opaque replay: pi replays the original thinking tokens
+        msg["reasoning_details"] = reasoning_details
     if calls:
         msg["tool_calls"] = calls
     if mcp:

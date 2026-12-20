@@ -867,6 +867,10 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
             out["_call_id"] = m.get("tool_call_id")
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
+        # pi replays its thinking as an opaque reasoning_details blob: the server must carry it through so the
+        # splice can reinstall the original ids verbatim instead of re-tokenizing the reasoning text
+        if m.get("reasoning_details"):
+            out["reasoning_details"] = m["reasoning_details"]
         if role == "tool" and m.get("tool_call_id"):    # which call it answers: a template may name the tool by it
             out["tool_call_id"] = m["tool_call_id"]
         if m.get("tool_calls"):

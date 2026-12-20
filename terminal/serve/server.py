@@ -9092,12 +9092,13 @@ class Service:
         return flags
 
     def _splice_thinking_tokens(self, messages, tools, kwargs, ids: list[int]) -> list[int]:
-        """Replace each rendered thinking block's re-tokenized ids with the original ids this server stored for it
-        (thinking_tokens_memory), so a replayed thinking block is token-identical to the one generated and the KV
-        prefix does not diverge at it.  Blocks without stored ids (a thinking this server never wrote) are left as
-        re-tokenized.  A no-op when the think markers are not single tokens or nothing is stored."""
+        """Replace each rendered thinking block's re-tokenized ids with the original ids, so a replayed thinking
+        block is token-identical to the one generated and the KV prefix does not diverge at it.  The original ids
+        come first from the message's replayed reasoning_details (pi's opaque replay: the engine's own ids, never
+        re-tokenized); the text-keyed thinking_tokens_memory is the fallback for older/non-pi clients.  Blocks
+        with neither are left as re-tokenized.  A no-op when the think markers are not single tokens."""
         markers = self._think_marker_ids()
-        if markers is None or not self.thinking_tokens_memory:
+        if markers is None:
             return ids
         open_id, close_id = markers
         flags = self._rendered_thinking_flags(messages, kwargs)
@@ -9106,8 +9107,10 @@ class Service:
         for i, m in enumerate(messages):
             if not flags[i]:
                 continue
-            key = m.get("reasoning_content").strip()
-            stored = self.thinking_tokens_memory.get(key)
+            stored = self._thinking_ids_from_message(m)
+            if stored is None:
+                rc = m.get("reasoning_content")
+                stored = self.thinking_tokens_memory.get(rc.strip()) if isinstance(rc, str) and rc.strip() else None
             try:
                 o = ids.index(open_id, pos)
             except ValueError:                        # no block left for this message: keep the rest verbatim
@@ -9828,17 +9831,20 @@ class Service:
         (not the answer text) so encode_prompt() can splice the exact ids back into a replayed thinking block,
         which the client sends as reasoning_content."""
         key, reasoning = text.strip(), reasoning.strip()
+        # Store the original thinking ids by the THINKING text (the splice looks them up by reasoning_content),
+        # even when the answer text is empty (a pure-thinking turn): the answer-keyed reasoning_memory below
+        # still needs both, but the token splice only needs the thinking text and its ids.
+        if reasoning and reasoning_ids:
+            self.thinking_tokens_memory[reasoning] = list(reasoning_ids)
+            self.thinking_tokens_memory.move_to_end(reasoning)
+            while len(self.thinking_tokens_memory) > 512:
+                self.thinking_tokens_memory.popitem(last=False)
         if not key or not reasoning:
             return
         self.reasoning_memory[key] = reasoning
         self.reasoning_memory.move_to_end(key)
         while len(self.reasoning_memory) > 512:
             self.reasoning_memory.popitem(last=False)
-        if reasoning_ids:
-            self.thinking_tokens_memory[reasoning] = list(reasoning_ids)
-            self.thinking_tokens_memory.move_to_end(reasoning)
-            while len(self.thinking_tokens_memory) > 512:
-                self.thinking_tokens_memory.popitem(last=False)
 
     def restore_reasoning(self, messages):
         """The earlier answers of `messages` with their thinking where the client left it out and this server wrote
@@ -9861,6 +9867,42 @@ class Service:
         if len(open_ids) != 1 or len(close_ids) != 1:
             return None
         return open_ids[0], close_ids[0]
+
+    @staticmethod
+    def _encode_thinking_details(ids: list[int]) -> str:
+        """The original thinking ids as an opaque blob, for pi's reasoning_details replay (the OpenRouter
+        `reasoning.encrypted` shape: `data` is an opaque string).  Base64 of little-endian int32, compacted."""
+        if not ids:
+            return ""
+        return base64.b64encode(struct.pack(f"<{len(ids)}i", *ids)).decode("ascii")
+
+    @staticmethod
+    def _decode_thinking_details(data: str) -> list[int] | None:
+        """Inverse of _encode_thinking_details; None on any malformed input (never raises: a bad blob falls
+        through to re-tokenization, which is always safe)."""
+        if not data or not isinstance(data, str):
+            return None
+        try:
+            raw = base64.b64decode(data, validate=True)
+            if len(raw) % 4 != 0 or len(raw) == 0:
+                return None
+            n = len(raw) // 4
+            return list(struct.unpack(f"<{n}i", raw))
+        except Exception:
+            return None
+
+    def _thinking_ids_from_message(self, m) -> list[int] | None:
+        """The original thinking ids carried in a replayed reasoning_details entry (pi's opaque replay), or None.
+        A reasoning.encrypted entry with a decodable blob wins; the text-keyed memory is the fallback."""
+        rd = m.get("reasoning_details") if isinstance(m, dict) else None
+        if not isinstance(rd, list):
+            return None
+        for d in rd:
+            if isinstance(d, dict) and d.get("type") == "reasoning.encrypted" and isinstance(d.get("data"), str):
+                ids = self._decode_thinking_details(d["data"])
+                if ids:
+                    return ids
+        return None
 
     def thinking_token_ids(self, raw_ids: list[int], started_in_thinking: bool = False) -> list[int]:
         """A reply's original thinking tokens: the ids written between the think markers, in generation order
@@ -10867,10 +10909,13 @@ class Service:
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n,
                 "reasoning_recoveries": recovery_count}
-        if self.preserve_thinking:
-            # run() keeps these by the reply's text so a replayed thinking block is spliced back as the exact ids;
-            # `thinking` is true when the prompt opened the block, so the reply's first tokens are thinking
-            done["reasoning_token_ids"] = self.thinking_token_ids(raw_ids, thinking)
+        # The reply's original thinking tokens, carried back so the client can replay them as a reasoning block
+        # and encode_prompt() can splice them verbatim (the opaque replay). `thinking` is true when the prompt
+        # opened the block, so the reply's first tokens are thinking.  Captured unconditionally: the text-keyed
+        # memory (preserve_thinking below) is the client-less fallback, the opaque replay is the reliable path.
+        _rtids = self.thinking_token_ids(raw_ids, thinking)
+        if _rtids:
+            done["reasoning_token_ids"] = _rtids
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
             if finish == "length":
@@ -11146,6 +11191,13 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 last["strata_rejected_tool_calls"] = x["rejected_tool_calls"]     # #3796: only when a call was refused as undeclared
             if x.get("unread_tool_markup"):
                 last["strata_unread_tool_markup"] = x["unread_tool_markup"]
+            if x.get("reasoning_token_ids"):
+                # The reply's original thinking tokens, as an opaque reasoning.encrypted detail: pi replays them
+                # verbatim (reasoning_details) so a replayed thinking block is token-identical to the one generated.
+                data = svc._encode_thinking_details(x["reasoning_token_ids"])
+                if data:
+                    last["choices"][0]["delta"]["reasoning_details"] = [
+                        {"type": "reasoning.encrypted", "data": data}]
             yield last
     if not answered_done and not cancel.is_set():
         # Every admitted request ends with a "done" event that carries its finish reason. A run that simply stopped (a 200 with one chunk and no
