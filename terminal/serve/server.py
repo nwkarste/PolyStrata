@@ -9102,31 +9102,45 @@ class Service:
             return ids
         open_id, close_id = markers
         flags = self._rendered_thinking_flags(messages, kwargs)
+        n_flags = sum(1 for f in flags if f)
+        if n_flags == 0:
+            print(f"[splice] no flagged thinking blocks: flags={flags} msgs={len(messages)} n_ids={len(ids)}", flush=True)
         out: list[int] = []
         pos = 0
+        n_spliced = 0
         for i, m in enumerate(messages):
             if not flags[i]:
                 continue
             stored = self._thinking_ids_from_message(m)
-            if stored is None:
+            if stored is not None:
+                stored_src = "reasoning_details"
+            else:
+                stored_src = "memory"
                 rc = m.get("reasoning_content")
                 stored = self.thinking_tokens_memory.get(rc.strip()) if isinstance(rc, str) and rc.strip() else None
+                if stored is None:
+                    stored_src = "none"
             try:
                 o = ids.index(open_id, pos)
             except ValueError:                        # no block left for this message: keep the rest verbatim
                 out.extend(ids[pos:])
+                print(f"[splice] msg {i}: flags=Y src={stored_src} ids={len(stored) if stored else 0}: NO open at pos={pos} n_ids={len(ids)}", flush=True)
                 return out
             try:
                 c = ids.index(close_id, o + 1)
             except ValueError:
                 out.extend(ids[pos:])
+                print(f"[splice] msg {i}: flags=Y src={stored_src} ids={len(stored) if stored else 0}: NO close after open o={o} n_ids={len(ids)}", flush=True)
                 return out
             out.extend(ids[pos:o])
             out.append(open_id)
             out.extend(stored if stored is not None else ids[o + 1:c])
             out.append(close_id)
             pos = c + 1
+            n_spliced += 1
+            print(f"[splice] msg {i}: flags=Y src={stored_src} stored_ids={len(stored) if stored else 0} retokenized={c - o - 1} o={o} c={c}", flush=True)
         out.extend(ids[pos:])
+        print(f"[splice] done: n_in={len(ids)} n_out={len(out)} spliced={n_spliced} flags={n_flags}", flush=True)
         return out
 
     def _decode_reasoning_details_messages(self, messages) -> list[dict]:
@@ -9135,7 +9149,7 @@ class Service:
         _splice_thinking_tokens() can reinstall the exact ids.  A no-op for any message that already carries
         reasoning_content (or whose blob cannot be decoded)."""
         out = []
-        for m in messages:
+        for i, m in enumerate(messages):
             if m.get("role") != "assistant" or m.get("reasoning_content"):
                 out.append(m)
                 continue
@@ -9146,9 +9160,15 @@ class Service:
             try:
                 text = self.tok.decode(ids) or ""
             except Exception:
+                print(f"[decode] msg {i}: blob found but decode failed (ids={len(ids)})", flush=True)
                 out.append(m)
                 continue
-            out.append(dict(m, reasoning_content=text) if text.strip() else m)
+            if text.strip():
+                print(f"[decode] msg {i}: reasoning_details->reasoning_content ids={len(ids)} text_chars={len(text)}", flush=True)
+                out.append(dict(m, reasoning_content=text))
+            else:
+                print(f"[decode] msg {i}: blob decoded empty (ids={len(ids)}), kept as-is", flush=True)
+                out.append(m)
         return out
 
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
@@ -9161,6 +9181,7 @@ class Service:
         exact_key = (self._prompt_cache_scope(), _freeze_val(messages), _freeze_val(tools), _freeze_val(kwargs),
                      bool(self.effort_end), bool(self.preserve_thinking))
         ids = None
+        cache_hit = False
         with self._prompt_cache_lock:                     # _tpl_cache_put takes this same (non-reentrant) lock: stay out
             hit = self._exact_prompt_cache.get(exact_key)
             if hit is not None:
@@ -9168,6 +9189,8 @@ class Service:
                 if self.prompts is not None:
                     self.prompts.last_reused = hit[1]
                 ids = list(hit[0])
+                cache_hit = True
+        print(f"[encode] cache_hit={cache_hit} msgs={len(messages)} n_ids={len(ids) if ids else '(render)'}", flush=True)
         if ids is None:
             marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals,
                                                                 keep_tool_wrap=not self.qwen4)
@@ -9184,7 +9207,9 @@ class Service:
                 self._tpl_cache_put(self._exact_prompt_cache, exact_key, (list(ids), len(prompt)))
         # The cache keeps the re-tokenized ids; a replayed thinking block is spliced to its original ids on every
         # call (the store it reads, thinking_tokens_memory, is server state the cache key does not cover).
-        return self._splice_thinking_tokens(messages, tools, kwargs, ids)
+        spliced = self._splice_thinking_tokens(messages, tools, kwargs, ids)
+        print(f"[encode] cache_hit={cache_hit} n_ids_in={len(ids)} n_ids_out={len(spliced)} (splice changed {len(spliced) - len(ids)})", flush=True)
+        return spliced
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
