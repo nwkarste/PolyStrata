@@ -2,6 +2,11 @@
 
 #include "common.cuh"
 
+// Local fix for #340 on Turing cards WITHOUT tensor cores (GTX 1650/1660, sm_75): TURING_MMA_AVAILABLE
+// is gated on architecture only, so the IMMA path is selected there, where it is ~3x slower than the
+// native dp4a path. Force the dp4a path: device side via the undef, host side in use_mma_data_layout below.
+#undef TURING_MMA_AVAILABLE
+
 #include <climits>
 #include <cstdint>
 
@@ -187,7 +192,7 @@ struct ggml_cuda_mmq_config {
 
     // TODO transition all combinations of GPUs and quantizations to the MMA data layout.
     __host__ int use_mma_data_layout(const int cc) const {
-        if (amd_mfma_available(cc) || amd_wmma_available(cc) || turing_mma_available(cc)) {
+        if (amd_mfma_available(cc) || amd_wmma_available(cc)) {
             return true;
         }
         return false;
