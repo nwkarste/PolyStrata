@@ -760,6 +760,11 @@ class MockEngine:
         for t in self.script[:max_new]:
             if cancel.is_set():
                 return
+            # a requested stop (the server cut the stream) ends the engine at its next token, as the real
+            # engine does on STOP
+            if getattr(cancel, "_strata_request_stop", False):
+                cancel._strata_request_stop = False
+                return
             if self.delay:
                 time.sleep(self.delay)
             yield t
@@ -2360,10 +2365,21 @@ class StrataEngine:
         at = next((i for i in range(len(ids) - 1, 0, -1) if ids[i] in self.turn_ids), None)
         tail = getattr(self, "effort_tail_ids", ())
         if at is not None and at > 0 and tail:
-            prev = next((i for i in range(at - 1, 0, -1) if ids[i] in self.turn_ids), None)
+            # the trailing effort turn sits before the generation tail (assistant header + think-open),
+            # whose own openers are turn ids too: walk back over up to three of them looking for the effort header
             n_tail = len(tail)
-            if prev is not None and prev + 1 + n_tail <= len(ids) and tuple(ids[prev + 1:prev + 1 + n_tail]) == tail:
-                at = prev
+            cand = at
+            for _ in range(3):
+                cand = next((i for i in range(cand - 1, 0, -1) if ids[i] in self.turn_ids), None)
+                if cand is None:
+                    break
+                if cand + 1 + n_tail <= len(ids) and tuple(ids[cand + 1:cand + 1 + n_tail]) == tail:
+                    at = cand
+                    break
+            else:
+                print(f"[turn_key] at={at} tail={tail} (no effort header within 3 turns)", flush=True)
+        else:
+            print(f"[turn_key] at={at} tail_len={len(tail)}", flush=True)
         return f" turn_at={at}" if at is not None else ""
 
     def prefix_key(self, sampling, ids=None) -> str:
@@ -4109,6 +4125,7 @@ class StrataEngine:
         else:
             self._send_gen("GEN", int(max_new), keys, ids, embeddings=embeddings, proc0=proc0, via_send=False)   # (a bad id stays the request's own ValueError)
         done = False
+        stop_sent = False                   # a requested stop went out; the loop keeps reading to DONE
         # #481: how long the engine may stay silent from here.  Until the first line: the request's first prompt
         # chunk at the slowest prompt reading on top of silence_s; a PP line resets it to its own chunk's time.
         silence = float(self.silence_s or 0)
@@ -4123,6 +4140,22 @@ class StrataEngine:
         last_silence_act = self._activity() if allow > 0 else None
         try:
             while True:
+                # A requested stop (the caller cut the stream and wants the engine's tail recorded): send STOP
+                # once and keep reading - the tail's T lines come out until DONE, so the caller records what the
+                # engine parks (the tail's last token, shown after the stop, is never read into the conversation)
+                if not stop_sent and getattr(cancel, "_strata_request_stop", False):
+                    cancel._strata_request_stop = False
+                    stop_sent = True
+                    proc = self.proc
+                    if proc is not proc0:        # #5573: a restart replaced the engine; a STOP would end its successor's request
+                        proc = None
+                    if self.can_stop and proc is not None:
+                        try:
+                            with (wlock if wlock is not None else contextlib.nullcontext()):
+                                proc.stdin.write(stop_line)
+                                proc.stdin.flush()
+                        except (OSError, ValueError):
+                            pass
                 wait = 10.0
                 if allow > 0:
                     wait = min(wait, allow - (time.monotonic() - heard))
@@ -8932,7 +8965,7 @@ class Service:
             self._tpl_cache_put(self._render_inc_cache, (n_msg, eff_key), (_freeze_val(filtered), raw))
         return raw + INK_TEXT_OPEN if off else raw
 
-    def _render_qwen_cached(self, messages, tools, kw: dict, agp: bool) -> str:
+    def _render_qwen_cached(self, messages, tools, kw: dict, agp: bool, effort_key=()) -> str:
         filtered = _filter_empty_turns(messages)
         kw_no_agp = {k: v for k, v in kw.items() if k != "add_generation_prompt"}
         tools_key = _freeze_val(tools) if tools else ()
@@ -8940,14 +8973,18 @@ class Service:
         # Only cache immutable prefix when preserve_thinking is explicitly present or not using template default True
         # (both qwen36 and serve/chat_template.jinja keep preserve=True when preserve_thinking=True; Qwen4 defaults
         # preserve_thinking=True and also reorders tool-result runs against the preceding assistant's tool_calls, so
-        # we never split an incremental suffix starting on a tool message).
-        cache_key = ("qwen", self.model, id(self.template), tools_key, _freeze_val(sorted(kw_no_agp.items())))
+        # we never split an incremental suffix starting on a tool message).  effort_key: the effort_end path stores
+        # the FULL prompt (its effort turn included) here, so a prefix parked for one effort must never be spliced
+        # after a different effort's conversation.
+        cache_key = ("qwen", self.model, id(self.template), tools_key, _freeze_val(sorted(kw_no_agp.items())), effort_key)
         n_msg = len(filtered)
         num_sys = 0
         while num_sys < n_msg and isinstance(filtered[num_sys], dict) and filtered[num_sys].get("role") in ("system", "developer"):
             num_sys += 1
         sentinel_prefix, gen_suffix = self._qwen_const_parts(kw_no_agp)
         hit = None
+        _cache_size = len(self._render_inc_cache) if self._render_inc_cache is not None else 0
+        _key_repr = ("qwen", self.model, id(self.template), tools_key, _freeze_val(sorted(kw_no_agp.items())), effort_key)
         if self._render_inc_cache is not None and sentinel_prefix and not any(
             isinstance(m, dict) and m.get("role") in ("system", "developer") for m in filtered[num_sys:]
         ):
@@ -8958,21 +8995,29 @@ class Service:
                             hit = (k_len, prefix_no_agp)
                             break
         prompt = None
+        _hit_used = False
         if hit is not None:
             k_len, prefix_no_agp = hit
             last_m = filtered[k_len - 1]
-            if isinstance(last_m, dict) and last_m.get("role") != "tool" \
-                    and not (isinstance(filtered[k_len], dict) and filtered[k_len].get("role") == "tool") \
-                    and not any(
+            # the prefix may end on a tool message (the effort_end path parks the full prompt, effort turn and
+            # generation tail included, after any message); what must never start the standalone-rendered suffix
+            # is a tool result, whose call match would look for the preceding assistant in the prefix
+            _cond_lastm = isinstance(last_m, dict)
+            _cond_notool = not (isinstance(filtered[k_len], dict) and filtered[k_len].get("role") == "tool")
+            _cond_nosys = not any(
                 isinstance(m, dict) and m.get("role") in ("system", "developer") for m in filtered[k_len:]
-            ):
-                if preserve or (last_m.get("role") == "user" and not (
+            )
+            if _cond_lastm and _cond_notool and _cond_nosys:
+                _cond_pres = preserve or (last_m.get("role") == "user" and not (
                     (t := _text_of(last_m.get("content")).strip()).startswith("<tool_response>") and t.endswith("</tool_response>")
-                )):
+                ))
+                if _cond_pres:
                     sentinel_user = {"role": "user", "content": "__STRATA_SENTINEL__"}
                     s_full = self.template.render([sentinel_user] + filtered[k_len:], tools=None, add_generation_prompt=agp, **kw_no_agp)
-                    if s_full.startswith(sentinel_prefix):
+                    _sent_ok = s_full.startswith(sentinel_prefix)
+                    if _sent_ok:
                         prompt = prefix_no_agp + s_full[len(sentinel_prefix):]
+                        _hit_used = True
         if prompt is None:
             prompt = self.template.render(filtered, tools=tools, add_generation_prompt=agp, **kw_no_agp)
         # Store immutable prefix boundary
@@ -9029,7 +9074,22 @@ class Service:
             and (not getattr(self.template, "_has_add_vision_id", False) or not kwargs.get("add_vision_id"))
         )
         default_efforts = (None, "", "high", "medium") if self.qwen4 else (None, "", "xhigh", "high")
-        if not self.effort_end or self.call_format != "function" or (not off and effort in default_efforts):
+        _normal = not self.effort_end or self.call_format != "function" or (not off and effort in default_efforts)
+
+        def _dbg_ret(p, tag):
+            import re as _re
+            _pos = [m.start() for m in _re.finditer("system\nReasoning effort is set to", p)]
+            print(f"[render] {tag}: n_msgs={len(messages)} effort={effort!r} off={off} qwen4={self.qwen4} "
+                  f"branch={'normal' if _normal else 'effort_end'} len={len(p)} "
+                  f"effort_at_chars={_pos} tail80={p[-80:]!r}", flush=True)
+            try:
+                with open(f"/tmp/render_dbg_{len(messages)}_{len(p)}.txt", "w", encoding="utf-8") as _f:
+                    _f.write(p)
+            except Exception:
+                pass
+            return p
+
+        if _normal:
             if qwen_inc_ok:
                 return self._render_qwen_cached(messages, tools, kwargs, bool(kwargs.get("add_generation_prompt", True)))
             prompt = self.template.render(messages, tools=tools, **kwargs)
@@ -9037,21 +9097,59 @@ class Service:
                 return gemma_model_turn(prompt, not off)
             # GLM's template has no switch for thinking and always ends on an open <think>: closing it at once is
             # the empty thinking block the template itself writes into the history
-            return prompt + "</think>" if off and prompt.endswith("<think>") else prompt
+            return _dbg_ret(prompt + "</think>" if off and prompt.endswith("<think>") else prompt, "normal")
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
-        if getattr(self.template, "_effort_only_at_agp", False):
-            history = self._render_qwen_cached(messages, tools, base, False) if qwen_inc_ok else \
-                self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
-            _, gen_suffix = self._qwen_const_parts({k: v for k, v in kwargs.items() if k != "add_generation_prompt"})
-            tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
-            return history + tail + gen_suffix
-        history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
-        full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
-        mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
-        if not full.startswith(mine):                  # a template this cannot take apart: rendered as asked
-            return full
+        # the effort_end path renders history incrementally too: Qwen4's template needs no last_query_index for a
+        # split after a non-tool message (its last-user logic is inert with preserve_thinking, and its tool-result
+        # reordering stays self-contained in a suffix that starts on an assistant)
+        effort_inc_ok = qwen_inc_ok or (
+            self.qwen4
+            and self.call_format == "function"
+            and (not getattr(self.template, "_has_add_vision_id", False) or not kwargs.get("add_vision_id"))
+            and kwargs.get("preserve_thinking") is not False
+        )
+        history = self._render_qwen_cached(messages, tools, base, False, effort) if effort_inc_ok else \
+            self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
-        return history + tail + full[len(mine):]
+        if getattr(self.template, "_effort_only_at_agp", False):
+            _, gen_suffix = self._qwen_const_parts({k: v for k, v in kwargs.items() if k != "add_generation_prompt"})
+        else:
+            full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
+            mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
+            if not full.startswith(mine):              # a template this cannot take apart: rendered as asked
+                return _dbg_ret(full, "effort_end_fallback")
+            gen_suffix = full[len(mine):]
+        result = history + tail + gen_suffix
+        # #effort-park: park the prompt MINUS its generation tail as the immutable prefix, so the next turn's
+        # history render reuses it and the engine's parked conversation (...last message + effort turn +
+        # generation tail + generation) matches the next prompt's layout: the replayed assistant block supplies
+        # its own assistant/think-open header, which lines up with the parked generation tail token for token,
+        # and its spliced thinking ids match the parked generation.  The effort turn stays in the prefix; keyed
+        # by effort so a changed effort never splices a new tail after another effort's parked turn.
+        prefix_to_store = result[:-len(gen_suffix)] if gen_suffix and result.endswith(gen_suffix) else None
+        if self._render_inc_cache is not None and effort_inc_ok and tail and prefix_to_store is not None:
+            filtered = _filter_empty_turns(messages)
+            n_msg = len(filtered)
+            num_sys = 0
+            while num_sys < n_msg and isinstance(filtered[num_sys], dict) \
+                    and filtered[num_sys].get("role") in ("system", "developer"):
+                num_sys += 1
+            last_m = filtered[-1] if filtered else None
+            preserve = (base.get("preserve_thinking") is not False) if self.qwen4 else bool(base.get("preserve_thinking"))
+            if (isinstance(last_m, dict) and n_msg > num_sys and preserve
+                    and not any(isinstance(m, dict) and m.get("role") in ("system", "developer")
+                                for m in filtered[num_sys:])):
+                kw_no_agp = {k: v for k, v in base.items() if k != "add_generation_prompt"}
+                tools_key = _freeze_val(tools) if tools else ()
+                cache_key = ("qwen", self.model, id(self.template), tools_key,
+                             _freeze_val(sorted(kw_no_agp.items())), effort)
+                self._tpl_cache_put(self._render_inc_cache, (n_msg, cache_key), (_freeze_val(filtered), prefix_to_store))
+                print(f"[effort-park] STORE n_msg={n_msg} effort={effort!r} prefix_len={len(prefix_to_store)} tail={tail[:40]!r} prefix_tail60={prefix_to_store[-60:]!r}", flush=True)
+            else:
+                print(f"[effort-park] SKIP n_msg={n_msg} effort={effort!r} last_m={type(last_m).__name__} num_sys={num_sys} preserve={preserve}", flush=True)
+        else:
+            print(f"[effort-park] SKIP-outer cache={self._render_inc_cache is not None} effort_inc_ok={effort_inc_ok} tail={bool(tail)} prefix_to_store={prefix_to_store is not None}", flush=True)
+        return _dbg_ret(result, "effort_end")
 
     @staticmethod
     def _message_text(m) -> str:
@@ -9092,19 +9190,25 @@ class Service:
         return flags
 
     def _splice_thinking_tokens(self, messages, tools, kwargs, ids: list[int]) -> list[int]:
-        """Replace each rendered thinking block's re-tokenized ids with the original ids, so a replayed thinking
-        block is token-identical to the one generated and the KV prefix does not diverge at it.  The original ids
-        come first from the message's replayed reasoning_details (pi's opaque replay: the engine's own ids, never
-        re-tokenized); the text-keyed thinking_tokens_memory is the fallback for older/non-pi clients.  Blocks
-        with neither are left as re-tokenized.  A no-op when the think markers are not single tokens."""
+        """Replace each rendered answer's interior (from the think open marker to im_end) with the original
+        generated tokens, so a replayed answer is token-identical to the one generated and the KV prefix does not
+        diverge at it.  The original tokens are the message's ENTIRE generated sequence (thinking + text + calls +
+        im_end) from its replayed reasoning_details (pi's opaque replay: the engine's own ids, never re-tokenized);
+        the text-keyed thinking_tokens_memory is the fallback for older/non-pi clients (thinking only - then only
+        the thinking block is spliced, as before).  Answers with neither are left as re-tokenized.  A no-op when the
+        think markers are not single tokens."""
+        import os as _os
+        if _os.environ.get("STRATA_NO_SPLICE"):
+            return ids
         markers = self._think_marker_ids()
         if markers is None:
             return ids
         open_id, close_id = markers
+        im_end_ids = self.tok.encode(IM_END, parse_special=True)
         flags = self._rendered_thinking_flags(messages, kwargs)
         n_flags = sum(1 for f in flags if f)
         if n_flags == 0:
-            print(f"[splice] no flagged thinking blocks: flags={flags} msgs={len(messages)} n_ids={len(ids)}", flush=True)
+            return ids
         out: list[int] = []
         pos = 0
         n_spliced = 0
@@ -9124,31 +9228,78 @@ class Service:
                 o = ids.index(open_id, pos)
             except ValueError:                        # no block left for this message: keep the rest verbatim
                 out.extend(ids[pos:])
-                print(f"[splice] msg {i}: flags=Y src={stored_src} ids={len(stored) if stored else 0}: NO open at pos={pos} n_ids={len(ids)}", flush=True)
                 return out
-            try:
-                c = ids.index(close_id, o + 1)
-            except ValueError:
-                out.extend(ids[pos:])
-                print(f"[splice] msg {i}: flags=Y src={stored_src} ids={len(stored) if stored else 0}: NO close after open o={o} n_ids={len(ids)}", flush=True)
-                return out
-            out.extend(ids[pos:o])
+            # The interior runs from the open marker to im_end (the whole answer): the stored blob is the ENTIRE
+            # generated sequence (thinking + wrap-up + answer, each pass's final stop token dropped), so it
+            # replaces the re-rendered interior and the im_end sequence the template wrote stays in place.
+            # A memory-only blob (thinking only, from a non-pi client) splices just the thinking block, up to
+            # the close marker.
+            full = stored is not None and stored_src == "reasoning_details" and bool(im_end_ids)
+            if full:
+                e = self._find_ids_seq(ids, im_end_ids, o + 1)
+                if e is None:
+                    # the turn ended without im_end (cut by max tokens): the blob cannot be spliced whole (it
+                    # would duplicate the answer), so the message stays re-tokenized
+                    out.extend(ids[pos:])
+                    return out
+                interior = (o, e)
+            else:
+                try:
+                    c = ids.index(close_id, o + 1)
+                except ValueError:
+                    out.extend(ids[pos:])
+                    return out
+                interior = (o, c)
+            o_b, e_b = interior
+            out.extend(ids[pos:o_b])
             out.append(open_id)
-            out.extend(stored if stored is not None else ids[o + 1:c])
-            out.append(close_id)
-            pos = c + 1
+            if full:
+                out.extend(stored)                        # the whole answer; the im_end sequence at e_b stays
+                pos = e_b
+            else:
+                # the memory blob may be the ENTIRE generated sequence (thinking + answer): cap it at its close
+                # marker so the answer is not duplicated into the thinking block
+                think_stored = stored
+                if think_stored is not None and close_id is not None:
+                    try:
+                        think_stored = think_stored[:think_stored.index(close_id)]
+                    except ValueError:
+                        pass
+                out.extend(think_stored if think_stored is not None else ids[o_b + 1:e_b])
+                out.append(close_id)
+                pos = e_b + 1
             n_spliced += 1
-            print(f"[splice] msg {i}: flags=Y src={stored_src} stored_ids={len(stored) if stored else 0} retokenized={c - o - 1} o={o} c={c}", flush=True)
         out.extend(ids[pos:])
-        print(f"[splice] done: n_in={len(ids)} n_out={len(out)} spliced={n_spliced} flags={n_flags}", flush=True)
         return out
+
+    @staticmethod
+    def _find_ids_seq(ids, seq, start):
+        """The index where the token sequence `seq` first occurs in `ids` at or after `start`, or None.
+        im_end is several tokens on many models, so a single-token index search cannot find it."""
+        if not seq:
+            return None
+        L = len(seq)
+        i = start
+        n = len(ids)
+        while i <= n - L:
+            try:
+                i = ids.index(seq[0], i)
+            except ValueError:
+                return None
+            if ids[i:i + L] == seq:
+                return i
+            i += 1
+        return None
 
     def _decode_reasoning_details_messages(self, messages) -> list[dict]:
         """A client that replays a thinking block as an opaque reasoning_details blob (pi) sends no
         reasoning_content: decode the blob's ids back to text so the chat template renders the thinking block and
         _splice_thinking_tokens() can reinstall the exact ids.  A no-op for any message that already carries
-        reasoning_content (or whose blob cannot be decoded)."""
+        reasoning_content (or whose blob cannot be decoded).  The blob is the ENTIRE generated sequence (thinking +
+        text + calls + im_end); the template needs only the thinking text, so the blob is cut at the close marker."""
         out = []
+        markers = self._think_marker_ids()
+        close_id = markers[1] if markers else None
         for i, m in enumerate(messages):
             if m.get("role") != "assistant" or m.get("reasoning_content"):
                 out.append(m)
@@ -9157,17 +9308,21 @@ class Service:
             if not ids:
                 out.append(m)
                 continue
+            think_ids = ids
+            if close_id is not None:
+                try:
+                    ci = ids.index(close_id)
+                    think_ids = ids[:ci]
+                except ValueError:
+                    pass
             try:
-                text = self.tok.decode(ids) or ""
+                text = self.tok.decode(think_ids) or ""
             except Exception:
-                print(f"[decode] msg {i}: blob found but decode failed (ids={len(ids)})", flush=True)
                 out.append(m)
                 continue
             if text.strip():
-                print(f"[decode] msg {i}: reasoning_details->reasoning_content ids={len(ids)} text_chars={len(text)}", flush=True)
                 out.append(dict(m, reasoning_content=text))
             else:
-                print(f"[decode] msg {i}: blob decoded empty (ids={len(ids)}), kept as-is", flush=True)
                 out.append(m)
         return out
 
@@ -9190,7 +9345,6 @@ class Service:
                     self.prompts.last_reused = hit[1]
                 ids = list(hit[0])
                 cache_hit = True
-        print(f"[encode] cache_hit={cache_hit} msgs={len(messages)} n_ids={len(ids) if ids else '(render)'}", flush=True)
         if ids is None:
             marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals,
                                                                 keep_tool_wrap=not self.qwen4)
@@ -9207,9 +9361,7 @@ class Service:
                 self._tpl_cache_put(self._exact_prompt_cache, exact_key, (list(ids), len(prompt)))
         # The cache keeps the re-tokenized ids; a replayed thinking block is spliced to its original ids on every
         # call (the store it reads, thinking_tokens_memory, is server state the cache key does not cover).
-        spliced = self._splice_thinking_tokens(messages, tools, kwargs, ids)
-        print(f"[encode] cache_hit={cache_hit} n_ids_in={len(ids)} n_ids_out={len(spliced)} (splice changed {len(spliced) - len(ids)})", flush=True)
-        return spliced
+        return self._splice_thinking_tokens(messages, tools, kwargs, ids)
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
@@ -9952,19 +10104,25 @@ class Service:
                     return ids
         return None
 
-    def thinking_token_ids(self, raw_ids: list[int], started_in_thinking: bool = False) -> list[int]:
+    def thinking_token_ids(self, raw_ids: list[int], started_in_thinking: bool = False,
+                           end_idx: int | None = None) -> list[int]:
         """A reply's original thinking tokens: the ids written between the think markers, in generation order
         (all blocks concatenated, matching the joined reasoning text).  `started_in_thinking` is true when the prompt
         already opened the thinking block (thinking on), so the reply's first tokens are thinking even though the
         opening marker is in the prompt, not in `raw_ids`.  Empty when the model's think markers are not single
-        tokens (then a replay cannot be spliced exactly and falls back to re-tokenization)."""
+        tokens (then a replay cannot be spliced exactly and falls back to re-tokenization).  A reply that never
+        closes its think block (the model goes from thinking straight to text or a call) has no close marker to stop
+        at: `end_idx`, the parser's reasoning boundary, caps the blob so the reply's text and calls are not dragged
+        into the opaque blob and duplicated into the replayed thinking block."""
         markers = self._think_marker_ids()
         if markers is None:
             return []
         open_id, close_id = markers
         out: list[int] = []
         in_think = bool(started_in_thinking)
-        for t in raw_ids:
+        for i, t in enumerate(raw_ids):
+            if end_idx is not None and i >= end_idx:
+                break
             if t == open_id:
                 in_think = True
             elif t == close_id:
@@ -10093,6 +10251,8 @@ class Service:
         last_unread = 0
         was_post_call_lookahead = False
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
+        t_line_ids = []                                # the engine's own T-line ids: the opaque-replay blob
+        think_last_idx = -1                            # last t_line_ids index the parser still read as reasoning
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         # strata-poly finds the images' rows by their token; the split engine knows its own (its parser refuses the key: tests/split/test_split_gen_keys.py)
@@ -10266,6 +10426,8 @@ class Service:
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
+                        tail_drain = False                      # the engine is stopped; its post-stop tail is recorded as it comes
+                        budget_cut = False                      # the budget's cut point fell in this pass
                         script_unlocked = False                 # auto script_filter unlocked a script mid-reply (#1967)
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
                         opens = False                   # the thinking is over: write the forced call's opening
@@ -10287,6 +10449,14 @@ class Service:
                                     last_print = self._progress(last_print, st=st)
                                     last_out = time.perf_counter()
                                     yield "ping", None
+                                    continue
+                                if tail_drain:
+                                    # the engine's post-stop tail: shown and parked, so the recorded sequence
+                                    # carries it (no client bytes, no parser, no count)
+                                    for t in (raw_item if isinstance(raw_item, tuple) else (raw_item,)):
+                                        raw_ids.append(t)
+                                        t_line_ids.append(t)
+                                        seg.append(t)
                                     continue
                                 if isinstance(raw_item, tuple):
                                     rem_toks = raw_item
@@ -10349,6 +10519,7 @@ class Service:
                                                         with self.status_lock:
                                                             trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                                     raw_ids.extend(used)
+                                                    t_line_ids.extend(used)
                                                     seg.extend(used)
                                                     for tid in used:
                                                         run_len = run_len + 1 if tid == run_tok else 1
@@ -10406,9 +10577,11 @@ class Service:
                                             break
                                         finish = "stop"
                                         raw_ids.append(t)
+                                        t_line_ids.append(t)
                                         stop_gen = True
                                         break
                                     raw_ids.append(t)
+                                    t_line_ids.append(t)
                                     seg.append(t)
                                     thinking_n += parser.state in ("reasoning", "rcall")
                                     run_len = run_len + 1 if t == run_tok else 1
@@ -10427,6 +10600,8 @@ class Service:
                                     tail = (tail + piece)[-2:]
                                     prev_state = parser.state
                                     evs = cut(parser.feed(piece))
+                                    if parser.state == "reasoning":
+                                        think_last_idx = len(t_line_ids) - 1   # this token the parser still reads as reasoning
                                     if evs:
                                         pending_note_evs.extend(evs)
                                     now_pc = time.perf_counter()
@@ -10535,9 +10710,13 @@ class Service:
                                         thought += 1
                                         # at a clean point: no tag held back, no character split across tokens
                                         if thought >= budget and parser.clean and not detok.pending():
+                                            # cut here, but the rest of this batch is already shown by the engine
+                                            # (and parked): let it finish through the loop, then stop the engine
+                                            # and record its post-stop tail (also parked) - a break here would drop
+                                            # both from the recorded sequence, shorting the blob of the parked
+                                            # thinking
                                             wrap = True
-                                            stop_gen = True
-                                            break
+                                            budget_cut = True
                                     if force:
                                         if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
                                             force = None    # the model is writing a call of its own
@@ -10548,6 +10727,9 @@ class Service:
                                     if cancel.is_set():
                                         stop_gen = True
                                         break
+                                if budget_cut:
+                                    tail_drain = True     # stop the engine; record its parked post-stop tail
+                                    cancel._strata_request_stop = True
                                 if stop_gen:
                                     break
                         except EngineNonFinite:
@@ -10585,6 +10767,7 @@ class Service:
                             segment_done = getattr(self.engine, "last", None)
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
+                        cancel._strata_request_stop = False     # a stale request: the pass ended without it going out
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
@@ -10642,8 +10825,11 @@ class Service:
                                 for t in extra:
                                     n += 1
                                     raw_ids.append(t)
+                                    t_line_ids.append(t)     # parked in the next pass's prompt: the blob must carry it
                                     thinking_n += parser.state in ("reasoning", "rcall")
                                     evs = cut(parser.feed(detok.push(t)))
+                                    if parser.state == "reasoning":
+                                        think_last_idx = len(t_line_ids) - 1
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
@@ -10754,8 +10940,11 @@ class Service:
                         for t in extra:
                             n += 1
                             raw_ids.append(t)
+                            t_line_ids.append(t)     # parked in the next pass's prompt: the blob must carry it
                             thinking_n += parser.state in ("reasoning", "rcall")
                             evs = cut(parser.feed(detok.push(t)))
+                            if parser.state == "reasoning":
+                                think_last_idx = len(t_line_ids) - 1
                             self._note(n, evs, st, rate)
                             for ev in evs:
                                 yield "event", ev
@@ -10957,11 +11146,38 @@ class Service:
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n,
                 "reasoning_recoveries": recovery_count}
-        # The reply's original thinking tokens, carried back so the client can replay them as a reasoning block
-        # and encode_prompt() can splice them verbatim (the opaque replay). `thinking` is true when the prompt
-        # opened the block, so the reply's first tokens are thinking.  Captured unconditionally: the text-keyed
-        # memory (preserve_thinking below) is the client-less fallback, the opaque replay is the reliable path.
-        _rtids = self.thinking_token_ids(raw_ids, thinking)
+        # The reply's original tokens - the ENTIRE generated sequence (thinking + text + calls + im_end) - carried
+        # back so the client can replay it and encode_prompt() can splice it verbatim (the opaque replay).  The
+        # splice replaces the whole rendered answer interior (from the think open marker to im_end) with these
+        # tokens, so the replayed answer is token-identical to the parked KV: no BPE re-tokenization drift in the
+        # text/calls, and no mismatch when the model skips the  close marker.
+        # The shared engine-output queue can lead with T-lines a previous request or a yielded slot left behind;
+        # the reader picks them up ahead of this request's tokens, so t_line_ids can start with tokens this request
+        # never generated.  The DONE line's produced count is the engine's own total for this request, so trim the
+        # leading leftover to align the blob with the parked KV (the engine feeds exactly `generated` tokens).
+        # Trim any leading leftover T-lines a previous request or a yielded slot left in the shared
+        # engine-output queue.  The reference count is this request's own raw_ids length (the engine feeds
+        # exactly that many tokens for this request); engine.last.generated is stale here (it is updated after
+        # this loop, so it still holds the PREVIOUS request's count) and must not be used as the reference.
+        _gen = len(raw_ids)
+        if _gen is not None and len(t_line_ids) > _gen:
+            _drop = len(t_line_ids) - _gen
+            t_line_ids = t_line_ids[_drop:]
+            think_last_idx -= _drop
+            if think_last_idx < 0:
+                think_last_idx = -1
+        # Only the FINAL stop token is shown but never parked (delta_prod_read=1): each intermediate
+        # pass's last shown token IS parked, via the next pass's prompt delta (the next prompt carries the
+        # full shown sequence).  So drop exactly one token total, and the stored ids equal the parked
+        # generated sequence token-for-token (dropping one per pass instead diverges at the pass
+        # boundary, pushing the turn marks past the common prefix and collapsing reuse).
+        if t_line_ids:
+            t_line_ids = t_line_ids[:-1]
+        if think_last_idx >= len(t_line_ids):
+            think_last_idx = len(t_line_ids) - 1
+        if think_last_idx < -1:
+            think_last_idx = -1
+        _rtids = list(t_line_ids)
         if _rtids:
             done["reasoning_token_ids"] = _rtids
         if stops is not None and stops.hit is not None:

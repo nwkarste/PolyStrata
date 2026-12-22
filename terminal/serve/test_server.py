@@ -5255,7 +5255,8 @@ class ThinkingEngine(MockEngine):
         done = self.tok.decode(ids).endswith("</think>\n\n")
         text = self.ANSWER if done else self.THOUGHT + "</think>\n\n" + self.ANSWER
         for t in (self.tok.encode(text) + self.tok.encode("<|im_end|>", parse_special=True))[:max_new]:
-            if cancel.is_set():
+            if cancel.is_set() or getattr(cancel, "_strata_request_stop", False):
+                cancel._strata_request_stop = False
                 return
             yield t
 
@@ -5270,7 +5271,8 @@ class EndsInsideThinkingEngine(ThinkingEngine):
         done = self.tok.decode(ids).endswith("</think>" + chr(10) + chr(10))
         text = self.ANSWER if done else self.THOUGHT
         for t in (self.tok.encode(text) + self.tok.encode("<|im_end|>", parse_special=True))[:max_new]:
-            if cancel.is_set():
+            if cancel.is_set() or getattr(cancel, "_strata_request_stop", False):
+                cancel._strata_request_stop = False
                 return
             yield t
 
@@ -5647,7 +5649,8 @@ class CallingEngine(MockEngine):
         else:
             text = self.THOUGHT + "</think>\n\n" + self.ANSWER
         for t in (self.tok.encode(text) + self.tok.encode("<|im_end|>", parse_special=True))[:max_new]:
-            if cancel.is_set():
+            if cancel.is_set() or getattr(cancel, "_strata_request_stop", False):
+                cancel._strata_request_stop = False
                 return
             yield t
 

@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from serve.frontend import ChatTemplate, openai_to_messages
-from serve.server import ByteTokenizer, MockEngine, Service
+from serve.server import ByteTokenizer, IM_END, MockEngine, Service
 
 ROOT = Path(__file__).resolve().parents[1]
 CHAT = [
@@ -34,6 +34,16 @@ def thinking_block(svc, ids):
     o = ids.index(open_id)
     c = ids.index(close_id, o + 1)
     return ids[o + 1:c]
+
+
+def answer_block(svc, ids):
+    """The ids between the first  and the im_end sequence that ends the answer (a spliced full sequence)."""
+    open_id = svc._think_marker_ids()[0]
+    im_end_ids = svc.tok.encode(IM_END, parse_special=True)
+    o = ids.index(open_id)
+    e = svc._find_ids_seq(ids, im_end_ids, o + 1)
+    assert e is not None
+    return ids[o + 1:e]
 
 
 def make_service():
@@ -122,14 +132,19 @@ class Capture(unittest.TestCase):
         return done
 
     def test_the_done_payload_carries_the_ids(self):
+        # the ENTIRE generated sequence (thinking + close + answer): the final stop token (shown, never
+        # parked) is dropped
         done = self.answer([CHAT[0]])
-        self.assertEqual(done["reasoning_token_ids"], self.tok.encode("\nThe number is 42.\n"))
+        reply = "\nThe number is 42.\n" + chr(60) + "/think" + chr(62) + "\n\n42"
+        self.assertEqual(done["reasoning_token_ids"], self.tok.encode(reply, parse_special=True))
 
     def test_the_memory_is_populated(self):
         self.answer([CHAT[0]])
-        # keyed by the joined reasoning text (the thinking, sans the template's newlines)
+        # keyed by the joined reasoning text (the thinking, sans the template's newlines); the stored ids
+        # are the reply's entire generated sequence, its final stop token dropped
+        reply = "\nThe number is 42.\n" + chr(60) + "/think" + chr(62) + "\n\n42"
         self.assertEqual(self.svc.thinking_tokens_memory.get("The number is 42."),
-                         self.tok.encode("\nThe number is 42.\n"))
+                         self.tok.encode(reply, parse_special=True))
 
     def test_memory_is_bounded(self):
         for i in range(600):
@@ -169,11 +184,12 @@ class OpaqueDetails(unittest.TestCase):
              "reasoning_details": rd},
             {"role": "user", "content": "Goodbye."},
         ]
-        # the text-keyed memory deliberately holds a DIFFERENT (stale) set: the blob must win
+        # the text-keyed memory deliberately holds a DIFFERENT (stale) set: the blob must win.  The blob is
+        # the ENTIRE generated sequence: it splices the whole answer (open to im_end), not just the thinking
         self.svc.thinking_tokens_memory["The number is 42."] = [1, 2, 3]
         m, tools, kwargs = openai_to_messages({"messages": chat})
         ids_out = self.svc.encode_prompt(m, tools, kwargs)
-        self.assertEqual(thinking_block(self.svc, ids_out), ids)
+        self.assertEqual(answer_block(self.svc, ids_out), ids)
 
     def test_reasoning_details_with_missing_ids_falls_back_to_memory(self):
         """A reasoning_details entry that decodes to nothing falls back to the text-keyed memory."""
@@ -219,8 +235,8 @@ class OpaqueDetails(unittest.TestCase):
         ]
         m, tools, kwargs = openai_to_messages({"messages": chat})
         ids_out = self.svc.encode_prompt(m, tools, kwargs)
-        # the thinking block was rendered (not absent) and re-spliced to the blob's exact ids
-        self.assertEqual(thinking_block(self.svc, ids_out), ids)
+        # the thinking block was rendered (not absent) and the whole answer re-spliced to the blob's exact ids
+        self.assertEqual(answer_block(self.svc, ids_out), ids)
 
     def test_decode_reasoning_details_leaves_text_messages_untouched(self):
         """An assistant message that carries reasoning_content is not re-decoded or doubled."""

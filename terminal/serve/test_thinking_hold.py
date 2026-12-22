@@ -96,7 +96,8 @@ class WindowEngine:
                 k += len(window)
                 pending = list(window)
                 while pending:
-                    if cancel.is_set():
+                    if cancel.is_set() or getattr(cancel, "_strata_request_stop", False):
+                        cancel._strata_request_stop = False
                         finish = "cancel"
                         return
                     t = pending.pop(0)
@@ -156,15 +157,17 @@ class HoldCase(unittest.TestCase):
 
 
 class ThinkingHold(HoldCase):
-    def test_without_the_hold_the_second_pass_reads_the_reasoning_again(self):
-        """Today's behaviour, kept for an engine that does not say "hold": the engine ran past the cut, so the second
-        pass falls back to the checkpoint before the assistant turn and reads the reasoning again."""
+    def test_without_the_hold_the_second_pass_continues_from_the_live_session(self):
+        """An engine that does not say "hold": the server stops it at the cut and records its post-stop output, so
+        the second pass continues from the live session - the read is the last reasoning token and the wrap-up,
+        not the whole reasoning again."""
         got, passes = self.reply(20, can_hold=False)
         self.assertEqual(got, self.expected(20))
         self.assertEqual(len(passes), 2)
         self.assertIsNone(passes[0]["hold"])
+        self.assertEqual(passes[0]["sent"], 20)
         wrap = len(self.tok.encode(REASONING_WRAP_UP, parse_special=True))
-        self.assertGreater(passes[1]["read"], 20 + wrap)
+        self.assertEqual(passes[1]["read"], 1 + wrap)
 
     def test_the_hold_makes_the_second_pass_continue_from_the_live_session(self):
         got, passes = self.reply(20)

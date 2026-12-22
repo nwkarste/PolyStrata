@@ -227,6 +227,16 @@ public:
             int64_t at = 0, same = 0;
             for (size_t i = 0; i < slots_.size(); ++i) {
                 const int64_t c = common(slots_[i].seq, ids), r = reach(i, c, n);
+                std::fprintf(stderr, "[resume] slot %zu common=%lld reach=%lld marks=%zu end=%zu\n", i, (long long) c, (long long) r, slots_[i].marks.size(), (size_t) slots_[i].seq.size());
+                for (const auto& m : slots_[i].marks) std::fprintf(stderr, "[resume]   mark pos=%lld\n", (long long) m.pos);
+                if (c > 0 && c < (int64_t) slots_[i].seq.size() && c < n) {
+                    const int64_t a = std::max<int64_t>(c - 8, 0), b = std::min<int64_t>(std::min((int64_t) slots_[i].seq.size(), n), c + 8);
+                    std::fprintf(stderr, "[resume]   diverge@%lld stored=", (long long) c);
+                    for (int64_t p = a; p < b; ++p) std::fprintf(stderr, "%lld ", (long long) slots_[i].seq[(size_t) p]);
+                    std::fprintf(stderr, "new=");
+                    for (int64_t p = a; p < b; ++p) std::fprintf(stderr, "%lld ", (long long) ids[(size_t) p]);
+                    std::fprintf(stderr, "\n");
+                }
                 if (r > at || (r == at && i == cur_)) best = i, at = r, same = c;
             }
             // Pinned prefixes get the prompt further than any kept one (longest matching prefix wins).
@@ -399,6 +409,7 @@ public:
     /// pass adds none.
     void turn_at(int64_t at) {
         std::lock_guard<std::recursive_mutex> lk(m_);
+        std::fprintf(stderr, "[turn_at] at=%lld marks_now=%zu\n", (long long) at, cur().marks.size());
         turn_ = at;
         if (at > 0 && has_mark(cur(), at)) cur().last_turn = at;
     }
@@ -462,8 +473,12 @@ public:
         for (const Checkpoint& m : cur().marks) after_.push_back(m.pos);
         for (const int64_t p : due) {
             after_.push_back(p);
-            while (after_.size() > (size_t) o_.checkpoints)
-                after_.erase(after_.begin() + (std::ptrdiff_t) drop_of(after_, prefix_, o_.park_checkpoints > 0 ? turn_ : -1));
+            while (after_.size() > (size_t) o_.checkpoints) {
+                const size_t d = drop_of(after_, prefix_, turn_);
+                if (d >= after_.size()) break;   // every candidate is protected: keep the extra until one is not
+                std::fprintf(stderr, "[inside] at=%lld n=%lld turn_=%lld drop after_[%zu]=%lld\n", (long long) at, (long long) n, (long long) turn_, d, (long long) after_[d]);
+                after_.erase(after_.begin() + (std::ptrdiff_t) d);
+            }
         }
         const size_t due_bytes = raw_state_bytes_of();
         for (const int64_t p : due) {
@@ -779,7 +794,9 @@ public:
         while (!in.marks.empty() && in.marks.size() > (size_t) std::max(o_.checkpoints, 0)) {
             std::vector<int64_t> pos;
             for (const Checkpoint& m : in.marks) pos.push_back(m.pos);
-            in.marks.erase(in.marks.begin() + (std::ptrdiff_t) drop_of(pos));
+            const size_t d = drop_of(pos);
+            if (d >= pos.size()) break;
+            in.marks.erase(in.marks.begin() + (std::ptrdiff_t) d);
         }
         in.prompt = (int64_t) head.prompt;
         in.stamp = ++clock_;
@@ -2218,7 +2235,10 @@ private:
         while (s.marks.size() > (size_t) o_.checkpoints) {
             std::vector<int64_t> pos;
             for (const Checkpoint& m : s.marks) pos.push_back(m.pos);
-            s.marks.erase(s.marks.begin() + (std::ptrdiff_t) drop_of(pos, prefix_, o_.park_checkpoints > 0 ? turn_ : -1));
+            const size_t d = drop_of(pos, prefix_, turn_);
+            if (d >= pos.size()) break;   // every candidate is protected: keep the extra until one is not
+            std::fprintf(stderr, "[mark] at=%lld turn_=%lld drop pos[%zu]=%lld\n", (long long) at, (long long) turn_, d, (long long) pos[d]);
+            s.marks.erase(s.marks.begin() + (std::ptrdiff_t) d);
         }
         return b;
     }
@@ -2234,12 +2254,7 @@ private:
             const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
             if (g < gap) gap = g, drop = k;
         }
-        if (gap == INT64_MAX) {
-            for (size_t k = 0; k + 2 < pos.size(); ++k) {
-                const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
-                if (g < gap) gap = g, drop = k;
-            }
-        }
+        if (gap == INT64_MAX) return pos.size();   // every candidate is protected: nothing may go
         return drop;
     }
 
@@ -2743,7 +2758,9 @@ private:
             while (!in.marks.empty() && in.marks.size() > (size_t) std::max(o_.checkpoints, 1)) {
                 std::vector<int64_t> pos;
                 for (const Checkpoint& m : in.marks) pos.push_back(m.pos);
-                in.marks.erase(in.marks.begin() + (std::ptrdiff_t) drop_of(pos));
+                const size_t d = drop_of(pos);
+            if (d >= pos.size()) break;
+            in.marks.erase(in.marks.begin() + (std::ptrdiff_t) d);
             }
             in.prompt = std::min<int64_t>((int64_t) head.prompt, need);
             if (in.prompt <= 0) in.prompt = std::min(expected_prompt, need);
@@ -3737,7 +3754,9 @@ private:
             while (in.marks.size() > (size_t) o_.checkpoints) {
                 std::vector<int64_t> pos;
                 for (const Checkpoint& m : in.marks) pos.push_back(m.pos);
-                in.marks.erase(in.marks.begin() + (std::ptrdiff_t) drop_of(pos));
+                const size_t d = drop_of(pos);
+                if (d >= pos.size()) break;
+                in.marks.erase(in.marks.begin() + (std::ptrdiff_t) d);
             }
         }
         for (const auto& blk : res.blocks) {
