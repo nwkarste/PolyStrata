@@ -1045,7 +1045,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
             messages.append({"role": "user", "content": _parts_of(content)})
             continue
-        text, reasoning, calls, parts = [], [], [], []
+        text, reasoning, calls, parts, details = [], [], [], [], None
         for j, block in enumerate(content or []):
             if not isinstance(block, dict):       # a non-object block is skipped leniently, as _text_of / _check_parts
                 continue                          # do on OpenAI; it used to raise AttributeError here (a generic 400)
@@ -1060,6 +1060,11 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 if not isinstance(thinking, str):     # a non-string value crashed "".join(reasoning) below; name the
                     raise ValueError(f"messages[{i}].content[{j}].thinking must be a string")   # field, as text (#6098)
                 reasoning.append(thinking)
+                # the server's opaque thinking blob (its signature_delta): carrying it as reasoning_details lets the
+                # splice reinstall the original ids, so the replayed thinking is token-identical to the one generated
+                sig = block.get("signature")
+                if isinstance(sig, str) and sig.strip() and details is None:
+                    details = [{"type": "thinking.encrypted", "data": sig}]
             elif kind == "tool_addition":
                 # #5952: the added tool's definition where the client added it, in the form a tool_reference loads
                 # one (_tool_references): the prompt's start (its tool list) stays the same, and so does its cache
@@ -1090,6 +1095,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
             if reasoning:
                 out["reasoning_content"] = "".join(reasoning)
+            if details:
+                out["reasoning_details"] = details
             if calls:
                 out["tool_calls"] = calls
             messages.append(out)
@@ -1419,9 +1426,10 @@ class ToolCall:
 
 @dataclass
 class Event:
-    kind: str                     # "reasoning" | "content" | "tool_call"
+    kind: str                     # "reasoning" | "content" | "tool_call" | "thinking_ids"
     text: str = ""
     call: ToolCall | None = None
+    thinking_ids: list[int] | None = None   # kind "thinking_ids": the block's original ids (the Anthropic signature)
 
 
 THINK_END = "</think>"

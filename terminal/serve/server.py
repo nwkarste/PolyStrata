@@ -12637,7 +12637,7 @@ class Service:
         for i, m in enumerate(messages):
             if not flags[i]:
                 continue
-            stored = self._thinking_ids_from_message(m)
+            stored, stored_kind = self._thinking_ids_from_message(m)
             if stored is not None:
                 stored_src = "reasoning_details"
             else:
@@ -12656,7 +12656,10 @@ class Service:
             # replaces the re-rendered interior and the im_end sequence the template wrote stays in place.
             # A memory-only blob (thinking only, from a non-pi client) splices just the thinking block, up to
             # the close marker.
-            full = stored is not None and stored_src == "reasoning_details" and bool(im_end_ids)
+            # full mode is the OpenAI full-sequence blob (thinking + wrap-up + answer): it replaces the rendered
+            # interior open-to-im_end.  A thinking-only blob (the Anthropic signature) splices up to the close
+            # marker and leaves the rendered answer in place, as the memory blobs do.
+            full = stored is not None and stored_kind == "reasoning.encrypted" and bool(im_end_ids)
             if full:
                 e = self._find_ids_seq(ids, im_end_ids, o + 1)
                 if e is None:
@@ -12726,7 +12729,7 @@ class Service:
             if m.get("role") != "assistant" or m.get("reasoning_content"):
                 out.append(m)
                 continue
-            ids = self._thinking_ids_from_message(m)
+            ids, _kind = self._thinking_ids_from_message(m)
             if not ids:
                 out.append(m)
                 continue
@@ -14585,18 +14588,21 @@ class Service:
         except Exception:
             return None
 
-    def _thinking_ids_from_message(self, m) -> list[int] | None:
-        """The original thinking ids carried in a replayed reasoning_details entry (pi's opaque replay), or None.
-        A reasoning.encrypted entry with a decodable blob wins; the text-keyed memory is the fallback."""
+    def _thinking_ids_from_message(self, m) -> tuple[list[int] | None, str | None]:
+        """The original ids carried in a replayed reasoning_details entry (pi's opaque replay) and their kind,
+        or (None, None).  A decodable blob wins over the text-keyed memory.  Kinds: "reasoning.encrypted" is the
+        ENTIRE generated sequence (OpenAI's reasoning_details: thinking + wrap-up + answer); "thinking.encrypted"
+        is the thinking block only (the Anthropic signature: thinking + wrap-up, no answer)."""
         rd = m.get("reasoning_details") if isinstance(m, dict) else None
         if not isinstance(rd, list):
-            return None
+            return None, None
         for d in rd:
-            if isinstance(d, dict) and d.get("type") == "reasoning.encrypted" and isinstance(d.get("data"), str):
+            if (isinstance(d, dict) and isinstance(d.get("data"), str)
+                    and d.get("type") in ("reasoning.encrypted", "thinking.encrypted")):
                 ids = self._decode_thinking_details(d["data"])
                 if ids:
-                    return ids
-        return None
+                    return ids, d["type"]
+        return None, None
 
     def thinking_token_ids(self, raw_ids: list[int], started_in_thinking: bool = False,
                            end_idx: int | None = None) -> list[int]:
@@ -15333,6 +15339,11 @@ class Service:
                                     evs = cut(parser.feed(piece))
                                     if parser.state == "reasoning":
                                         think_last_idx = len(t_line_ids) - 1   # this token the parser still reads as reasoning
+                                    elif prev_state in ("reasoning", "rcall"):
+                                        # the thinking block ended with this token: its original ids (the thinking, any
+                                        # injected wrap-up included, up to the close marker) go out as the Anthropic
+                                        # signature, so a client's replay of the block is token-identical to the reply
+                                        evs.append(Event("thinking_ids", None, thinking_ids=list(t_line_ids[:-1])))
                                     if evs:
                                         pending_note_evs.extend(evs)
                                     now_pc = time.perf_counter()
@@ -16374,6 +16385,15 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             if ev.kind == "tool_call" and ev.call.id in streamed:
                 finished.add(ev.call.id)
                 continue
+            if ev.kind == "thinking_ids":
+                # the block's original ids: pi echoes them back as the block's signature, and the splice
+                # reinstalls them, so a replayed thinking block is token-identical to the one generated
+                if open_kind == "thinking" and index >= 0:
+                    data = svc._encode_thinking_details(ev.thinking_ids or [])
+                    if data:
+                        yield "content_block_delta", {"type": "content_block_delta", "index": index,
+                                                      "delta": {"type": "signature_delta", "signature": data}}
+                continue
             want = {"reasoning": "thinking", "content": "text", "tool_call": "tool_use", "tool_start": "tool_use"}[ev.kind]
             if ev.kind not in ("tool_call", "tool_start") and not ev.text:
                 continue
@@ -16406,6 +16426,12 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             if note is not None and x.get("timings"):
                 note(timings=x["timings"])          # the monitor's speed: Anthropic's events have no field for it
             if open_kind is not None:
+                # a reply that ended inside the thinking: its ids (thinking + wrap-up) are the block's signature
+                if open_kind == "thinking" and x.get("reasoning_token_ids"):
+                    data = svc._encode_thinking_details(x["reasoning_token_ids"])
+                    if data:
+                        yield "content_block_delta", {"type": "content_block_delta", "index": index,
+                                                      "delta": {"type": "signature_delta", "signature": data}}
                 yield close()
             stop = "stop_sequence" if x.get("stop_sequence") is not None else \
                 "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \

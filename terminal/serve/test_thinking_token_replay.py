@@ -3,12 +3,14 @@ re-tokenized), so the KV prefix does not diverge at the block and later turns do
 
     python -m unittest serve.test_thinking_token_replay -v
 """
+import json
 import threading
 import unittest
+import urllib.request
 from pathlib import Path
 
-from serve.frontend import ChatTemplate, openai_to_messages
-from serve.server import ByteTokenizer, IM_END, MockEngine, Service
+from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages
+from serve.server import ByteTokenizer, IM_END, MockEngine, Service, serve
 
 ROOT = Path(__file__).resolve().parents[1]
 CHAT = [
@@ -155,6 +157,67 @@ class Capture(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AnthropicSignature(unittest.TestCase):
+    """The Anthropic route: the reply's thinking block carries its original ids in its signature, and a
+    replayed thinking block (thinking + signature) is spliced back as the original ids."""
+
+    def setUp(self):
+        self.tok = ThinkByteTokenizer()
+        close = chr(60) + "/think" + chr(62)
+        self.svc = Service(MockEngine(self.tok, "\nThe number is 42.\n" + close + "\n\n42"), self.tok,
+                           ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc.preserve_thinking = True
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def post(self, path, body):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.loads(r.read())
+
+    def ask(self):
+        s, b = self.post("/v1/messages", {"model": "m", "max_tokens": 64,
+                                         "thinking": {"type": "enabled", "budget_tokens": 32},
+                                         "messages": [{"role": "user", "content": "Think of a number."}]})
+        self.assertEqual(s, 200)
+        return b
+
+    def test_the_signature_carries_the_original_thinking_ids(self):
+        b = self.ask()
+        blocks = b["content"]
+        think = next(bl for bl in blocks if bl["type"] == "thinking")
+        self.assertTrue(think.get("signature"))
+        ids = self.svc._decode_thinking_details(think["signature"])
+        self.assertIsNotNone(ids)
+        # the reply's original thinking tokens: up to the close marker (the answer is not in the blob)
+        self.assertEqual(ids, self.tok.encode("\nThe number is 42.\n", parse_special=True))
+
+    def test_a_replayed_signature_splices_the_original_ids(self):
+        b = self.ask()
+        blocks = b["content"]
+        think = next(bl for bl in blocks if bl["type"] == "thinking")
+        text = next(bl for bl in blocks if bl["type"] == "text")
+        msgs = [
+            {"role": "user", "content": "Think of a number."},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": think["thinking"], "signature": think["signature"]},
+                {"type": "text", "text": text["text"]},
+            ]},
+            {"role": "user", "content": "Goodbye."},
+        ]
+        m, tools, kwargs = anthropic_to_messages({"messages": msgs})
+        ids = self.svc.encode_prompt(m, tools, kwargs, store=False)
+        # the spliced thinking block is the ORIGINAL ids (a re-tokenization of the text would differ)
+        open_id, close_id = self.svc._think_marker_ids()
+        o, c = ids.index(open_id), ids.index(close_id, ids.index(open_id) + 1)
+        self.assertEqual(ids[o + 1:c], self.tok.encode("\nThe number is 42.\n", parse_special=True))
 
 
 class OpaqueDetails(unittest.TestCase):
