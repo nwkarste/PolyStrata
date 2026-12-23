@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +24,8 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -70,26 +73,66 @@ struct SharedPrefixSavedHeader {
     uint64_t piece_rows = 0;
 };
 
+struct SharedPrefixRawSpan {
+    const uint8_t* ptr = nullptr;  // nullptr means `len` zero bytes (unless aux_off != SIZE_MAX)
+    size_t len = 0;
+    size_t aux_off = SIZE_MAX;     // when != SIZE_MAX, reads payload.raw_spans_aux.data() + aux_off
+};
+
 struct SharedPrefixPayload {
     SharedPrefixSavedHeader head{};
     uint64_t body_bytes = 0;
     std::vector<int32_t> tokens;
     struct MarkSlice {
         int64_t pos = 0;
-        Spill::ReadPin pin;
+        std::shared_ptr<const Spill> blob;
     };
     struct RowSlice {
-        Spill::ReadPin pin;
+        std::shared_ptr<const Spill> blob;
         size_t byte_offset = 0;
         size_t byte_len = 0;
     };
     std::vector<MarkSlice> marks;
     std::vector<RowSlice> row_slices;
+    std::vector<SharedPrefixRawSpan> raw_spans;
+    std::vector<uint8_t> raw_spans_aux;
     std::vector<uint8_t> copied_rows;
+
+    bool valid() const noexcept {
+        if (body_bytes == 0 || head.tokens == 0 || marks.empty() || marks.size() != head.marks) return false;
+        const size_t state_b = static_cast<size_t>(head.state_bytes);
+        for (const auto& m : marks) {
+            if (!m.blob || m.blob->bytes() < state_b) return false;
+        }
+        for (const auto& rs : row_slices) {
+            if (rs.byte_len > 0 &&
+                (!rs.blob || rs.byte_offset > rs.blob->bytes() || rs.byte_len > rs.blob->bytes() - rs.byte_offset))
+                return false;
+        }
+        if (row_slices.empty() && !raw_spans.empty()) {
+            if (head.row_bytes != 0 && head.tokens > std::numeric_limits<uint64_t>::max() / head.row_bytes)
+                return false;
+            const uint64_t expect = head.tokens * head.row_bytes;
+            uint64_t sum = 0;
+            for (const auto& sp : raw_spans) {
+                if (sp.aux_off != SIZE_MAX) {
+                    if (sp.ptr != nullptr || sp.aux_off > raw_spans_aux.size() ||
+                        sp.len > raw_spans_aux.size() - sp.aux_off)
+                        return false;
+                }
+                if (sp.len > std::numeric_limits<uint64_t>::max() - sum) return false;
+                sum += static_cast<uint64_t>(sp.len);
+            }
+            if (sum != expect) return false;
+        }
+        return true;
+    }
 
     void release_buffers() noexcept {
         marks.clear();
         row_slices.clear();
+        std::vector<SharedPrefixRawSpan>().swap(raw_spans);
+        std::vector<uint8_t>().swap(raw_spans_aux);
         std::vector<uint8_t>().swap(copied_rows);
     }
 };
@@ -124,6 +167,8 @@ public:
         /// Conversations from the worker thread).
         std::vector<std::filesystem::path> protected_paths;
         SharedPrefixPayload payload;
+        /// Opaque main-thread ref token returned via take_completed_releases() once worker finishes reading payload.
+        uint64_t retained_ref_id = 0;
         /// Optional hook invoked on worker thread after atomic rename succeeds (or verified intact on disk).
         /// Caller must ensure thread safety if provided; production callers prefer take_completed() on the main thread.
         std::function<std::vector<std::filesystem::path>(int64_t at, const std::vector<int32_t>& tokens,
@@ -196,7 +241,7 @@ public:
     }
 
     EnqueueResult enqueue(Job&& job) {
-        if (job.at < 1 || job.fname.empty() || job.final_path.empty() || job.payload.body_bytes == 0 ||
+        if (job.at < 1 || job.fname.empty() || job.final_path.empty() || !job.payload.valid() ||
             (int64_t) job.payload.tokens.size() < job.at) {
             return EnqueueResult::invalid;
         }
@@ -291,6 +336,14 @@ public:
         return out;
     }
 
+    /// Drain opaque ref tokens of finished jobs for main-thread release (e.g. Engine::release_kv_cow_prefix).
+    std::vector<uint64_t> take_completed_releases() {
+        std::vector<uint64_t> out;
+        std::lock_guard<std::mutex> lk(mu_);
+        out.swap(completed_releases_);
+        return out;
+    }
+
     Stats stats() const {
         std::lock_guard<std::mutex> lk(mu_);
         return stats_;
@@ -346,6 +399,46 @@ public:
     }
 
 private:
+    template <typename PutFn>
+    static bool flush_stage_buf(PutFn& put, const uint8_t* data, size_t& used) {
+        if (used == 0) return true;
+        const bool ok_w = put(data, used);
+        used = 0;
+        return ok_w;
+    }
+
+    template <typename PutFn>
+    static bool stream_raw_spans(const SharedPrefixPayload& payload, PutFn&& put) {
+        constexpr size_t kStageBytes = 65536;
+        std::vector<uint8_t> stage(kStageBytes);
+        size_t stage_used = 0;
+        for (const auto& sp : payload.raw_spans) {
+            if (sp.len == 0) continue;
+            const uint8_t* src =
+                (sp.aux_off != SIZE_MAX) ? (payload.raw_spans_aux.data() + sp.aux_off) : sp.ptr;
+            if (src == nullptr) {
+                size_t left = sp.len;
+                while (left > 0) {
+                    if (stage_used == kStageBytes && !flush_stage_buf(put, stage.data(), stage_used)) return false;
+                    const size_t n = std::min(left, kStageBytes - stage_used);
+                    std::memset(stage.data() + stage_used, 0, n);
+                    stage_used += n;
+                    left -= n;
+                }
+                continue;
+            }
+            if (sp.len >= kStageBytes) {
+                if (!flush_stage_buf(put, stage.data(), stage_used)) return false;
+                if (!put(src, sp.len)) return false;
+            } else {
+                if (stage_used + sp.len > kStageBytes && !flush_stage_buf(put, stage.data(), stage_used)) return false;
+                std::memcpy(stage.data() + stage_used, src, sp.len);
+                stage_used += sp.len;
+            }
+        }
+        return flush_stage_buf(put, stage.data(), stage_used);
+    }
+
     static bool parse_prefix_hash_from_name(const std::string& fname, uint64_t& out_hash) {
         if (fname.size() != 27 || fname.compare(0, 7, "prefix-") != 0 || fname.compare(23, 4, ".bin") != 0)
             return false;
@@ -393,11 +486,15 @@ private:
                                  job.fname.c_str());
                 }
             }
-            // Ensure Spill::ReadPin holders are dropped before signaling completion.
+            // Ensure Spill blob references are dropped before signaling completion.
             job.payload.release_buffers();
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 in_flight_keys_.erase(job.key);
+                if (job.retained_ref_id != 0) {
+                    completed_releases_.push_back(job.retained_ref_id);
+                    job.retained_ref_id = 0;
+                }
                 if (saved_ok) {
                     saved_keys_.insert(job.key);
                     completed_.push_back({job.at, std::move(job.payload.tokens), std::move(job.final_utf8)});
@@ -474,6 +571,46 @@ private:
         const unsigned long pid = (unsigned long) ::getpid();
 #endif
         const fs::path part = job.dir / (job.fname + "." + std::to_string(pid) + ".part");
+        struct PartFileGuard {
+            const fs::path& path;
+#ifndef _WIN32
+            int fd = -1;
+#else
+            HANDLE h = INVALID_HANDLE_VALUE;
+#endif
+            bool created = false;
+            bool committed = false;
+
+            explicit PartFileGuard(const fs::path& p) noexcept : path(p) {}
+            PartFileGuard(const PartFileGuard&) = delete;
+            PartFileGuard& operator=(const PartFileGuard&) = delete;
+
+#ifndef _WIN32
+            int close() noexcept {
+                if (fd < 0) return 0;
+                const int f = fd;
+                fd = -1;
+                return ::close(f);
+            }
+#else
+            BOOL close() noexcept {
+                if (h == INVALID_HANDLE_VALUE) return TRUE;
+                const HANDLE handle = h;
+                h = INVALID_HANDLE_VALUE;
+                return CloseHandle(handle);
+            }
+#endif
+            void commit() noexcept { committed = true; }
+
+            ~PartFileGuard() noexcept {
+                (void) close();
+                if (created && !committed) {
+                    std::error_code rm_ec;
+                    fs::remove(path, rm_ec);
+                }
+            }
+        };
+
         Hasher hash;
         std::string why;
         bool ok = false;
@@ -484,37 +621,45 @@ private:
             if (!put(job.payload.tokens.data(), (size_t) job.at * sizeof(int32_t))) return false;
             const size_t state_b = (size_t) job.payload.head.state_bytes;
             for (const auto& m : job.payload.marks) {
-                if (!m.pin || m.pin.bytes() < state_b) {
+                Spill::ReadPin pin(m.blob);
+                if (!pin || pin.bytes() < state_b) {
                     why = "missing mark snapshot";
                     return false;
                 }
-                if (!put(&m.pos, sizeof(m.pos)) || !put(m.pin.data(), state_b)) return false;
+                if (!put(&m.pos, sizeof(m.pos)) || !put(pin.data(), state_b)) return false;
             }
             if (!job.payload.row_slices.empty()) {
                 for (const auto& rs : job.payload.row_slices) {
-                    if (!rs.pin || rs.byte_offset + rs.byte_len > rs.pin.bytes()) {
+                    if (rs.byte_len == 0) continue;
+                    Spill::ReadPin pin(rs.blob);
+                    if (!pin || rs.byte_offset > pin.bytes() || rs.byte_len > pin.bytes() - rs.byte_offset) {
                         why = "missing row snapshot";
                         return false;
                     }
-                    if (rs.byte_len > 0 && !put(rs.pin.data() + rs.byte_offset, rs.byte_len)) return false;
+                    if (!put(pin.data() + rs.byte_offset, rs.byte_len)) return false;
                 }
+            } else if (!job.payload.raw_spans.empty()) {
+                if (!stream_raw_spans(job.payload, put)) return false;
             } else if (!job.payload.copied_rows.empty()) {
                 if (!put(job.payload.copied_rows.data(), job.payload.copied_rows.size())) return false;
             }
             return true;
         };
 
+        PartFileGuard part_guard(part);
 #ifndef _WIN32
-        int fd = ::open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        int fd = ::open(part.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         if (fd < 0) {
             why = std::strerror(errno);
         } else {
+            part_guard.fd = fd;
+            part_guard.created = true;
             (void) ::fchmod(fd, 0600);
             const auto write_all = [&](const void* p, size_t n) -> bool {
                 const uint8_t* src = static_cast<const uint8_t*>(p);
                 size_t left = n;
                 while (left > 0) {
-                    const ssize_t w = ::write(fd, src, left);
+                    const ssize_t w = ::write(fd, src, std::min<size_t>(left, 1u << 24));
                     if (w < 0) {
                         if (errno == EINTR) continue;
                         why = std::strerror(errno);
@@ -541,7 +686,7 @@ private:
                 ok = false;
                 why = std::strerror(errno);
             }
-            if (::close(fd) != 0 && ok) {
+            if (part_guard.close() != 0 && ok) {
                 ok = false;
                 why = std::strerror(errno);
             }
@@ -553,6 +698,8 @@ private:
             if (h == INVALID_HANDLE_VALUE) {
                 why = "CreateFileW failed (" + std::to_string((unsigned long) GetLastError()) + ")";
             } else {
+                part_guard.h = h;
+                part_guard.created = true;
                 const auto write_all = [&](const void* p, size_t n) -> bool {
                     const uint8_t* src = static_cast<const uint8_t*>(p);
                     size_t left = n;
@@ -580,7 +727,7 @@ private:
                     ok = false;
                     why = "FlushFileBuffers failed (" + std::to_string((unsigned long) GetLastError()) + ")";
                 }
-                if (!CloseHandle(h) && ok) {
+                if (!part_guard.close() && ok) {
                     ok = false;
                     why = "CloseHandle failed (" + std::to_string((unsigned long) GetLastError()) + ")";
                 }
@@ -592,7 +739,7 @@ private:
         }
 #endif
 
-        // Release Spill::ReadPin / copied_rows buffers before rename/prune.
+        // Release Spill references / copied_rows buffers before rename/prune.
         job.payload.release_buffers();
 
         if (ok) {
@@ -600,10 +747,11 @@ private:
             if (ec) {
                 ok = false;
                 why = ec.message();
+            } else {
+                part_guard.commit();
             }
         }
         if (!ok) {
-            fs::remove(part, ec);
             if (log_) {
                 std::fprintf(log_, "strata-poly: shared prefix cache: skipped disk save (%s): %s\n",
                              job.fname.c_str(), why.empty() ? "write error" : why.c_str());
@@ -638,6 +786,7 @@ private:
     std::condition_variable drain_cv_;
     std::deque<Job> queue_;
     std::vector<CompletedSave> completed_;
+    std::vector<uint64_t> completed_releases_;
     std::unordered_set<SharedPrefixKey, SharedPrefixKeyHash> in_flight_keys_;
     std::unordered_set<SharedPrefixKey, SharedPrefixKeyHash> saved_keys_;
     std::thread worker_;

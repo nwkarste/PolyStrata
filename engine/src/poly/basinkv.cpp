@@ -448,7 +448,7 @@ void BasinKvPool::init(const BasinKvConfig&) {
     throw std::runtime_error("BasinKV requires a CUDA, HIP, or Metal build");
 }
 void BasinKvPool::init(const BasinKvConfig& cfg, std::shared_ptr<BasinKvBlockStore> store) {
-    if (store) throw std::runtime_error("paged BasinKV is Metal-only in this release");
+    if (store) throw std::runtime_error("paged BasinKV requires a CUDA or Metal build");
     init(cfg);
 }
 void BasinKvPool::destroy() {}
@@ -464,17 +464,23 @@ int32_t BasinKvPool::seq_tag() const noexcept { return -1; }
 uint64_t BasinKvPool::capture_prefix_cow(int32_t, void*) { return 0; }
 bool BasinKvPool::mount_prefix_cow(uint64_t, int32_t, void*) { return false; }
 void BasinKvPool::read_block_table(int32_t, std::vector<int32_t>& table, void*) { table.clear(); }
+#if !defined(STRATA_GPU_METAL)
+void BasinKvPool::preflight_import_all_layers(int32_t, int32_t, int32_t, void*) {}
+#endif
 
 struct BasinKvBlockStore::Impl {};
 BasinKvBlockStore::BasinKvBlockStore() = default;
 BasinKvBlockStore::~BasinKvBlockStore() = default;
 std::shared_ptr<BasinKvBlockStore> BasinKvBlockStore::create(const BasinKvConfig&, int32_t, int64_t, int32_t) {
-    throw std::runtime_error("paged BasinKV is Metal-only in this release");
+    throw std::runtime_error("paged BasinKV requires a CUDA or Metal build");
 }
 int32_t BasinKvBlockStore::capacity_blocks() const noexcept { return 0; }
 int32_t BasinKvBlockStore::free_blocks(void*) { return 0; }
 size_t BasinKvBlockStore::host_bytes() const noexcept { return 0; }
 void BasinKvBlockStore::reserve(int32_t, void*, bool) {}
+#if !defined(STRATA_GPU_METAL)
+void BasinKvBlockStore::reserve_for_pools(const std::vector<BasinKvPool*>&, const std::vector<int32_t>&, void*) {}
+#endif
 bool BasinKvBlockStore::has_prefix(uint64_t) const noexcept { return false; }
 size_t BasinKvBlockStore::prefix_bytes(uint64_t) const noexcept { return 0; }
 void BasinKvBlockStore::release_prefix(uint64_t, void*) {}
@@ -508,21 +514,25 @@ void BasinKvPool::join_all_pending(void*) {}
 void BasinKvPool::join_bg_in_capture(void*) {}
 void BasinKvPool::mark_device_state_dirty() noexcept {}
 void BasinKvPool::sync_host_state(void*) {}
+void BasinKvPool::prepare_for_graph(void*) {}
 void BasinKvPool::sync_background() {}
-void BasinKvPool::append_prefill_chunk_f32(int32_t, const float*, const float*, int32_t, int32_t, void*) {
+void BasinKvPool::append_prefill_chunk_f32(int32_t, const float*, const float*, int32_t, int32_t, void*, bool) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::materialize_range_f16(int32_t, int32_t, int32_t, uint16_t*, uint16_t*, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
+void BasinKvPool::materialize_blocks_f16(int32_t, const int32_t*, int32_t, uint16_t*, uint16_t*, void*) {
+    throw std::runtime_error("BasinKV is not supported on this backend");
+}
 void BasinKvPool::append_decode_token_f32(int32_t, const float*, const float*, int32_t, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
-void BasinKvPool::submit_lookahead_f32(int32_t, const float*, void*, int32_t) {
+void BasinKvPool::submit_lookahead_f32(int32_t, const float*, void*, int32_t, int32_t) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 float* BasinKvPool::external_scores_buffer(int32_t) const noexcept { return nullptr; }
-void BasinKvPool::submit_select_from_scores(int32_t, const float*, void*, int32_t) {
+void BasinKvPool::submit_select_from_scores(int32_t, const float*, void*, int32_t, int32_t) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void basinkv_qsa_reduce_blocks(const float*, int32_t, float*, int32_t, int32_t, int32_t, int32_t, void*) {
@@ -531,7 +541,7 @@ void basinkv_qsa_reduce_blocks(const float*, int32_t, float*, int32_t, int32_t, 
 void BasinKvPool::append_decode_token_graph_f32(int32_t, const float*, const float*, const long long*, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
-void BasinKvPool::submit_lookahead_graph_f32(int32_t, const float*, void*, int32_t) {
+void BasinKvPool::submit_lookahead_graph_f32(int32_t, const float*, void*, int32_t, int32_t) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 void BasinKvPool::export_rows_f16(int32_t, int32_t, int32_t, uint16_t*, uint16_t*, void*) {

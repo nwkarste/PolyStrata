@@ -8,6 +8,7 @@
 #include "runtime.hpp"
 #include "strata/gpu/metal.hpp"
 #include "../src/poly/bell_compat.hpp"
+#include "../src/poly/hw_topo.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 #include <algorithm>
@@ -36,7 +37,12 @@ public:
     uint64_t total_ram = uint64_t(64) << 30;
     std::optional<size_t> mock_metal_used;
     size_t mock_host_extra = 0;
-    Engine::MetalVmStats mock_vm_stats{};
+    Engine::MetalVmStats mock_vm_stats{0, 0, 0, 0, true};
+    bool manual_clock = false;
+    uint64_t mock_now_ms = 100000;
+    mutable unsigned vm_stats_calls = 0;
+    std::function<void(size_t)> on_resize;
+    std::function<void(int)> on_layer_head;
     bool fail_rebind = false;
     bool mock_cache = false;
     bool supports_card_cache_bias = false;
@@ -45,6 +51,7 @@ public:
     size_t resized_to = 0;
     void *key = nullptr, *value = nullptr, *ring = nullptr;
     std::vector<uint8_t> dummy_exp_backing;
+    std::vector<float> warmup_tok_table_;
 
     explicit MemoryEngine(bool balanced = true, bool whole = false) {
         opt_.metal_balanced = balanced;
@@ -62,6 +69,7 @@ public:
     size_t allocations() const { return dev_allocs_.size(); }
     int64_t covered() const { return kv_rows_; }
     size_t headroom() { return metal_host_headroom(); }
+    bool pending_free_active() const { return metal_pending_free_.has_pending(); }
     size_t host_reserve() const { return metal_host_reserve(); }
     size_t small_cap() const { return metal_small_ram_cap(); }
     bool test_predict_partial_cache() const { return metal_predict_partial_cache(); }
@@ -117,25 +125,54 @@ public:
         windowed_ = windowed;
         block_pass_ = block_pass;
     }
+    void set_trim_fixture(int n_exp, const std::vector<uint8_t*>& slots, bool answered = true) {
+        n_moe_ = 1;
+        n_expert_ = n_exp;
+        opt_.ram_experts_mib = 0;   // select all resident slots in held so every slot is exercised
+        layers_.resize(1);
+        Layer& L = layers_[0];
+        L.moe = true;
+        L.exp_gate = L.exp_up = L.exp_down = nullptr;
+        L.gu_bytes = L.u_bytes = L.d_bytes = 0;
+        L.gu_stride = L.u_stride = 0;
+        L.slot = slots;
+        use_.assign((size_t) n_exp, answered ? 1 : 0);
+        recent_.clear();
+        prior_.clear();
+        trim_dropped_slot_.clear();
+        trim_drop_calls_ = 0;
+        mapper_done_.store(true, std::memory_order_release);
+    }
+    void set_trim_slot(int e, uint8_t* ptr) { layers_[0].slot[(size_t) e] = ptr; }
+    void test_invalidate_trim_dropped(int il, int e) { invalidate_trim_dropped(il, e); }
+    void set_mapper_done(bool done) { mapper_done_.store(done, std::memory_order_release); }
+    uint64_t test_trim_drop_calls() const { return trim_drop_calls_; }
+    const std::vector<const uint8_t*>& test_trim_dropped_slot() const { return trim_dropped_slot_; }
     using Engine::MetalVmStats;
     static std::optional<uint64_t> eval_small_ram_vm(std::optional<uint64_t> file_backed,
                                                      uint64_t total,
                                                      uint64_t wired,
                                                      uint64_t reclaim,
                                                      uint64_t comp = 0,
-                                                     uint64_t swap = 0) {
-        return metal_small_ram_avail_from_vm(file_backed, total, wired, reclaim, comp, swap);
+                                                     uint64_t swap = 0,
+                                                     uint32_t pressure_level = 0) {
+        return metal_small_ram_avail_from_vm(file_backed, total, wired, reclaim, comp, swap, pressure_level);
     }
-    static size_t eval_small_ram_cap_for(uint64_t total, uint64_t swap, bool growing = true) {
-        return metal_small_ram_cap_for(total, swap, growing);
+    static size_t eval_small_ram_cap_for(uint64_t total, uint64_t swap, bool growing = true,
+                                         uint32_t pressure_level = 0,
+                                         bool severe_swap_thrash = false) {
+        return metal_small_ram_cap_for(total, swap, growing, pressure_level, severe_swap_thrash);
     }
-    static bool eval_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap, uint64_t low_swap) {
-        return metal_swap_is_growing(vm, prev_swap, low_swap);
+    static bool eval_swap_is_growing(const MetalVmStats& vm, uint64_t prev_swap, uint64_t low_swap,
+                                     uint64_t prev_swapout = UINT64_MAX) {
+        return metal_swap_is_growing(vm, prev_swap, low_swap, prev_swapout);
     }
     static bool eval_pool_reseed_allowed(bool backed_off, size_t avail, size_t min_free, uint64_t total_ram,
                                          const MetalVmStats& vm, uint64_t prev_swap, uint64_t low_swap,
-                                         const char** reason_out = nullptr) {
-        return metal_pool_reseed_allowed(backed_off, avail, min_free, total_ram, vm, prev_swap, low_swap, reason_out);
+                                         const char** reason_out = nullptr,
+                                         uint64_t prev_swapout = UINT64_MAX) {
+        return metal_pool_reseed_allowed(backed_off, avail, min_free, total_ram, vm, prev_swap, low_swap, reason_out,
+                                         prev_swapout);
     }
     static int eval_adaptive_swap_cap(int base_cap, std::optional<uint64_t> avail_bytes,
                                       uint64_t min_free_bytes, int in_flight) {
@@ -182,12 +219,133 @@ public:
         for (size_t i = 0; i < n_slots; ++i) pool_state_[i].store(0, std::memory_order_relaxed);
         if (!workers_) workers_ = std::make_shared<strata::poly::Workers>(1);
     }
-    void set_swap_baseline(uint64_t prev_swap, uint64_t low_swap) {
+    void set_swap_baseline(uint64_t prev_swap, uint64_t low_swap, uint64_t prev_swapout = UINT64_MAX) {
         metal_swap_prev_bytes_ = prev_swap;
         metal_swap_low_bytes_ = low_swap;
+        metal_swapout_prev_bytes_ = prev_swapout;
+        metal_swapout_window_base_bytes_ = prev_swapout;
+        metal_calm_swap_samples_ = 0;
+        metal_calm_swap_last_ms_ = UINT64_MAX;
     }
     uint64_t swap_prev() const { return metal_swap_prev_bytes_; }
     uint64_t swap_low() const { return metal_swap_low_bytes_; }
+    uint64_t swapout_prev() const { return metal_swapout_prev_bytes_; }
+    int calm_swap_samples() const { return metal_calm_swap_samples_; }
+    const char* rekeep_backoff_reason() const { return rekeep_backoff_reason_; }
+    void refill_with_limit(size_t limit) {
+        recorded_ = true;
+        metal_cache_limit_ = limit;
+        if (!metal_slabs_.empty()) {
+            metal_release_all_slabs();
+        } else if (exp_) {
+            std::erase(dev_allocs_, exp_);
+            ck(cudaFree(exp_));
+            exp_ = nullptr;
+        }
+        cached_ = 0;
+        exp_at_ = 0;
+        metal_cache_bytes_ = 0;
+        layers_[0].slot.assign((size_t) n_expert_, nullptr);
+        fill_expert_cache();
+        metal_cache_limit_ = SIZE_MAX;
+    }
+    size_t slab_count() const { return metal_slabs_.size(); }
+    bool is_all_cached() const { return all_cached(); }
+    const std::vector<MetalExpertSlab>& slabs() const { return metal_slabs_; }
+    size_t cache_bytes() const { return metal_cache_bytes_; }
+    size_t test_compute_target(bool for_runtime_mind = false) {
+        return metal_compute_target_cache_bytes(for_runtime_mind);
+    }
+    void test_resize_cache(size_t limit) { metal_resize_cache(limit); }
+    void set_max_vram_mib(int mib) { opt_.max_vram_mib = mib; }
+    size_t test_shrink_slabs(size_t target) { return metal_shrink_cache(target); }
+    int test_grow_slabs(size_t target, int max_slabs = 0, const std::function<bool()>& y = {}) {
+        return metal_grow_cache(target, max_slabs, y);
+    }
+    void test_recycle_slot(int e) {
+        uint8_t* p = layers_[0].slot[(size_t) e];
+        if (!p) return;
+        layers_[0].slot[(size_t) e] = nullptr;
+        --cached_;
+        exp_at_ = exp_at_ >= layers_[0].slot_bytes ? exp_at_ - layers_[0].slot_bytes : 0;
+        const int t = layers_[0].trade;
+        if (t >= 0) {
+            if ((size_t) t >= metal_free_slots_.size()) metal_free_slots_.resize((size_t) t + 1);
+            metal_free_slots_[(size_t) t].push_back(p);
+        }
+    }
+    uint8_t* slot_ptr(int e) const { return layers_[0].slot[(size_t) e]; }
+    size_t layer_slot_bytes() const { return layers_[0].slot_bytes; }
+    void set_expert_use(int e, int64_t u) { use_[(size_t) e] = u; }
+    void set_expert_recent(int e, float r) {
+        if (recent_.size() < (size_t) n_expert_) recent_.assign((size_t) n_expert_, 0.f);
+        recent_[(size_t) e] = r;
+    }
+    void slab_pattern_fixture(int n_exp, size_t mat_bytes) {
+        const auto path = std::filesystem::temp_directory_path() /
+                          ("poly-metal-slab-arena-" + std::to_string(getpid()) + ".gguf");
+        const uint64_t header[] = {(uint64_t(3) << 32) | 0x46554747, 0, 0, 0};
+        { std::ofstream out(path, std::ios::binary); out.write(reinterpret_cast<const char*>(header), sizeof(header)); }
+        try { gg_ = std::make_unique<strata::poly::Shards>(path.string()); }
+        catch (...) { std::filesystem::remove(path); throw; }
+        std::filesystem::remove(path);
+        opt_.gpu_experts = true;
+        opt_.expert_swaps = 0;
+        n_moe_ = 1;
+        n_expert_ = n_exp;
+        cached_ = 0;
+        exp_at_ = 0;
+        recorded_ = false;
+        metal_cache_limit_ = SIZE_MAX;
+        metal_cache_bytes_ = 0;
+        dummy_exp_backing.resize(3 * (size_t) n_exp * mat_bytes);
+        for (int e = 0; e < n_exp; ++e) {
+            const uint8_t gb = (uint8_t) (0x10 + (e & 0x3F));
+            const uint8_t ub = (uint8_t) (0x50 + (e & 0x3F));
+            const uint8_t db = (uint8_t) (0x90 + (e & 0x3F));
+            uint8_t* g_dst = dummy_exp_backing.data() + (size_t) e * mat_bytes;
+            uint8_t* u_dst = dummy_exp_backing.data() + (size_t) (n_exp + e) * mat_bytes;
+            uint8_t* d_dst = dummy_exp_backing.data() + (size_t) (2 * n_exp + e) * mat_bytes;
+            std::memset(g_dst, gb, mat_bytes);
+            std::memset(u_dst, ub, mat_bytes);
+            std::memset(d_dst, db, mat_bytes);
+            // Tag first and last bytes with expert index so any truncation or mis-copy fails immediately.
+            g_dst[0] = (uint8_t) e; g_dst[mat_bytes - 1] = (uint8_t) (e ^ 0xA5);
+            u_dst[0] = (uint8_t) (e ^ 0x33); u_dst[mat_bytes - 1] = (uint8_t) (e ^ 0x5A);
+            d_dst[0] = (uint8_t) (e ^ 0x77); d_dst[mat_bytes - 1] = (uint8_t) (e ^ 0xC3);
+        }
+        Layer& L = layers_[0];
+        L.moe = true;
+        L.gu_type = L.u_type = L.d_type = kTestQ8_0;
+        L.gu_bytes = L.u_bytes = L.d_bytes = mat_bytes;
+        L.gu_stride = L.u_stride = mat_bytes;
+        L.exp_gate = dummy_exp_backing.data();
+        L.exp_up = dummy_exp_backing.data() + (size_t) n_exp * mat_bytes;
+        L.exp_down = dummy_exp_backing.data() + (size_t) (2 * n_exp) * mat_bytes;
+        L.slot.assign((size_t) n_exp, nullptr);
+        use_.assign((size_t) n_exp, 0);
+        recent_.assign((size_t) n_exp, 0.f);
+        fill_expert_cache();
+    }
+    bool verify_expert_bytes(int e) const {
+        const Layer& L = layers_[0];
+        const uint8_t* s = L.slot[(size_t) e];
+        if (!s) return false;
+        const uint8_t* hv = static_cast<const uint8_t*>(g::host_view(s));
+        if (!hv) return false;
+        const uint8_t* g_exp = L.exp_gate + (size_t) e * L.gu_stride;
+        const uint8_t* u_exp = L.exp_up + (size_t) e * L.u_stride;
+        const uint8_t* d_exp = L.exp_down + (size_t) e * L.d_bytes;
+        return std::memcmp(hv, g_exp, L.gu_bytes) == 0 &&
+               std::memcmp(hv + L.gu_bytes, u_exp, L.u_bytes) == 0 &&
+               std::memcmp(hv + L.gu2(), d_exp, L.d_bytes) == 0;
+    }
+    void* test_stream() const { return st_; }
+    void* test_dmalloc(size_t b, const char* w) { return dmalloc(b, w); }
+    unsigned growth_samples() const { return metal_growth_samples_; }
+    uint64_t last_shrink_ms() const { return metal_last_shrink_ms_; }
+    uint64_t last_mid_poll_ms() const { return metal_last_mid_poll_ms_; }
+    uint64_t last_growth_sample_ms() const { return metal_last_growth_sample_ms_; }
     bool rekeep_backed_off_flag() const { return rekeep_backed_off_; }
     size_t last_reseed_fills() const { return last_pool_reseed_fills_; }
     size_t last_reseed_bytes() const { return last_pool_reseed_bytes_; }
@@ -200,7 +358,36 @@ public:
         mock_cache = true; opt_.gpu_experts = true; n_moe_ = 1; n_expert_ = 2;
         cached_ = 0; metal_cache_bytes_ = size_t(1) << 20;
     }
-    bool mind() { return metal_mind_memory(); }
+    void attach_mock_exp(size_t cache_bytes) {
+        policy_fixture();
+        if (!exp_) exp_ = static_cast<uint8_t*>(dmalloc(256, "test mock expert allocation"));
+        metal_cache_bytes_ = cache_bytes;
+        freeze_experts_ = false;
+    }
+    bool mind(bool allow_grow = true, bool mid_gen = false) {
+        if (!manual_clock) mock_now_ms += 60000;
+        return metal_mind_memory(allow_grow, mid_gen);
+    }
+    bool mind_at(uint64_t t_ms, bool allow_grow = true) {
+        manual_clock = true;
+        mock_now_ms = t_ms;
+        return metal_mind_memory(allow_grow, !allow_grow);
+    }
+    bool mind_at(uint64_t t_ms, bool allow_grow, bool mid_gen) {
+        manual_clock = true;
+        mock_now_ms = t_ms;
+        return metal_mind_memory(allow_grow, mid_gen);
+    }
+    bool mind_card_at(uint64_t t_ms, bool allow_grow = true) {
+        manual_clock = true;
+        mock_now_ms = t_ms;
+        return mind_card_vram(allow_grow, !allow_grow);
+    }
+    bool mind_card_at(uint64_t t_ms, bool allow_grow, bool mid_gen) {
+        manual_clock = true;
+        mock_now_ms = t_ms;
+        return mind_card_vram(allow_grow, mid_gen);
+    }
     void freeze_policy() { freeze_experts_ = true; }
     void small_cache_fill_fixture(int n_exp, size_t mat_bytes, size_t fake_scratch_floats = 0,
                                   size_t fake_state_floats = 4, bool alloc_h_state = false, int swaps = 0) {
@@ -259,9 +446,15 @@ public:
         cached_ = cached;
     }
     int test_bell_chunk() const { return metal_bell_chunk_size(); }
+    bool allow_record = true;
+    bool allow_direct = false;
     void set_defer_rank(int r) { opt_.defer_rank = r; }
+    void set_in_step(bool v) { in_step_ = v; }
+    void set_workers_count(int n) { workers_ = std::make_shared<strata::poly::Workers>(n); }
     bool test_bell_on(int n) const { return bell_on(n); }
     bool metal_bell_defer_ok() const override { return bell_defer_ok; }
+    bool can_record(int) const override { return allow_record; }
+    bool can_direct_bell(int) const override { return allow_direct; }
     void fill(unsigned char byte) {
         for (const auto& b : bufs_) ck(g::memset_async(b.p, byte, b.capacity, static_cast<g::Stream>(st_)));
         ck(g::stream_synchronize(static_cast<g::Stream>(st_)));
@@ -310,6 +503,74 @@ public:
         exp_ = static_cast<uint8_t*>(dmalloc(256, "test frozen expert allocation"));
         metal_cache_bytes_ = 256; freeze_experts_ = true;
     }
+    void warmup_kv_oom_fixture() {
+        opt_.graphs = true;
+        opt_.dump = false;
+        opt_.max_context = 12288;
+        pos_ = 0;
+        n_vocab_ = 16;
+        rows_ = 1;
+        kv_rows_ = 0;
+        kv_reach_ = 0;
+        bufs_[0].capacity = 0;
+        attach_mock_exp(size_t(1024) << 20);
+        host = 0;
+        recorded_ = true;
+        stats_.tokens = 77;
+        use_ = {3, 5};
+        recent_ = {1.25f, 2.5f};
+        picks_ = true;
+        picks_has_logits_ = true;
+        eval_picks_ = true;
+        eval_picks_keep_logits_ = true;
+    }
+    void warmup_picks_throw_fixture() {
+        opt_.graphs = true;
+        opt_.dump = false;
+        opt_.max_context = 12288;
+        opt_.window = 1;
+        opt_.gpu_experts = false;
+        pos_ = 0;
+        n_embd_ = 64;
+        n_vocab_ = 16;
+        n_layer_ = 1;
+        lo_ = 0;
+        hi_ = 1;
+        rows_ = 1;
+        layers_.resize(1);
+        layers_[0].moe = false;
+        layers_[0].fixed = false;
+        tok_type_ = 0; // kTypeF32
+        tok_row_ = size_t(n_embd_) * sizeof(float);
+        warmup_tok_table_.assign(size_t(n_vocab_) * size_t(n_embd_), 0.1f);
+        tok_embd_ = reinterpret_cast<const uint8_t*>(warmup_tok_table_.data());
+        r_ = static_cast<float*>(dmalloc(size_t(n_embd_) * sizeof(float), "warmup r"));
+        xn_ = static_cast<float*>(dmalloc(size_t(n_embd_) * sizeof(float), "warmup xn"));
+        h_r_ = static_cast<float*>(hmalloc(size_t(n_embd_) * sizeof(float), "warmup h_r"));
+        at_ = static_cast<long long*>(dmalloc(2 * sizeof(long long), "warmup at"));
+        h_at_ = static_cast<long long*>(hmalloc(2 * sizeof(long long), "warmup h_at"));
+        logits_ = static_cast<float*>(dmalloc(size_t(n_vocab_) * sizeof(float), "warmup logits"));
+        h_logits_ = static_cast<float*>(hmalloc(size_t(n_vocab_) * sizeof(float), "warmup h_logits"));
+        d_picks_ = static_cast<strata::poly::Likeliest*>(dmalloc(sizeof(strata::poly::Likeliest), "warmup d_picks"));
+        h_picks_ = static_cast<strata::poly::Likeliest*>(hmalloc(sizeof(strata::poly::Likeliest), "warmup h_picks"));
+        float* head_w = static_cast<float*>(dmalloc(size_t(n_vocab_) * size_t(n_embd_) * sizeof(float), "warmup head"));
+        std::memset(g::host_view(head_w), 0, size_t(n_vocab_) * size_t(n_embd_) * sizeof(float));
+        output_ = {head_w, 0u, n_embd_, n_vocab_, 1.0f};
+        freeze_experts_ = false;
+        recorded_ = true;
+        stats_.tokens = 99;
+        use_ = {11, 13};
+        recent_ = {0.5f, 3.5f};
+    }
+    bool test_freeze_experts() const { return freeze_experts_; }
+    bool test_recorded() const { return recorded_; }
+    bool test_picks() const { return picks_; }
+    bool test_picks_has_logits() const { return picks_has_logits_; }
+    bool test_eval_picks() const { return eval_picks_; }
+    bool test_eval_picks_keep_logits() const { return eval_picks_keep_logits_; }
+    const std::vector<int64_t>& test_use() const { return use_; }
+    const std::vector<float>& test_recent() const { return recent_; }
+    static bool test_metal_gpu_embed_enabled() noexcept { return metal_gpu_embed_enabled(); }
     void set_cache_bias(float b) { opt_.cache_bias = b; }
     bool test_picks_like_alone() const { return picks_like_alone(); }
     bool card_cache_bias() const override { return supports_card_cache_bias; }
@@ -334,7 +595,11 @@ public:
         cache_graph(exp_);
     }
 protected:
-    MetalVmStats metal_vm_stats() const override { return mock_vm_stats; }
+    MetalVmStats metal_vm_stats() const override {
+        ++vm_stats_calls;
+        return mock_vm_stats;
+    }
+    uint64_t metal_now_ms() const override { return mock_now_ms; }
     std::optional<uint64_t> metal_host_available() const override { return host; }
     std::optional<uint64_t> metal_small_ram_host_avail() const override { return small_host ? small_host : host; }
     uint64_t metal_host_total_bytes() const override { return total_ram; }
@@ -345,6 +610,7 @@ protected:
     void metal_resize_cache(size_t limit) override {
         if (!mock_cache) { Engine::metal_resize_cache(limit); return; }
         ++resizes; resized_to = limit; metal_cache_bytes_ = limit;
+        if (on_resize) on_resize(limit);
     }
     void alloc_caches() override {
         key = kv_alloc(8, 1);
@@ -362,7 +628,9 @@ protected:
     int widest() const override { return 1; }
     int streams() const override { return 1; }
     bool bells() const override { return true; }
-    void layer_head(Layer&, int, int) override {}
+    void layer_head(Layer&, int il, int) override {
+        if (on_layer_head) on_layer_head(il);
+    }
     void layer_tail(Layer&, int, int) override {}
     void output_rows(int, int, float*) override {}
     void route(int, const float*, int32_t, int*, float*, float*) const override {}
@@ -1980,11 +2248,13 @@ int main() {
             e.fail_rebind = true;
             bool failed = false;
             try { e.grow(4097); } catch (const std::runtime_error&) { failed = true; }
-            require(failed && e.key == old && e.capacity() == 4096 * 8 && e.covered() == 4096,
-                    "failed relocation changed the live KV allocation");
+            require(failed && e.key != old && e.capacity() == 8192 * 8 && e.covered() == 4096,
+                    "failed rebind after sequential migration did not rebind live KV or preserve kv_rows_");
             require(e.allocations() == count, "failed relocation leaked allocations");
             e.check_prefix(4096 * 8, 31);
-            e.grow(4097); e.check_prefix(4096 * 8, 31);
+            e.grow(4097);
+            require(e.covered() == 8192, "retry after failed rebind did not advance kv_rows_");
+            e.check_prefix(4096 * 8, 31);
         }
         {
             MemoryEngine e; e.fill(29);
@@ -1994,9 +2264,13 @@ int main() {
             bool failed = false;
             try { e.grow(4097); } catch (const std::runtime_error&) { failed = true; }
             g::metal::testing::fail_allocation_after(-1);
-            require(failed && e.key == old && e.covered() == 4096, "allocation failure changed live KV");
-            require(e.allocations() == count && g::metal::testing::allocated_bytes() == allocated,
-                    "allocation failure leaked a replacement buffer");
+            require(failed && e.key != old && e.capacity() == 8192 * 8 && e.covered() == 4096,
+                    "mid-loop allocation failure did not keep migrated buffer live or preserve kv_rows_");
+            require(e.allocations() == count && g::metal::testing::allocated_bytes() == allocated + (size_t(4096 * 8)),
+                    "mid-loop allocation failure leaked a replacement buffer");
+            e.check_prefix(4096 * 8, 29);
+            e.grow(4097);
+            require(e.covered() == 8192, "retry after partial sequential migration did not complete");
             e.check_prefix(4096 * 8, 29);
         }
         {
@@ -2019,14 +2293,14 @@ int main() {
             e.host = (uint64_t(4) << 30) - (uint64_t(600) << 20);
             require(e.mind() && e.resizes == 1 && e.resized_to == (size_t(424) << 20),
                     "pressure >= 512 MiB did not immediately shrink by the host reserve deficit");
-            e.host = (uint64_t(4) << 30) + (uint64_t(640) << 20);
+            e.host = (uint64_t(4) << 30) + (uint64_t(900) << 20);
             require(!e.mind() && !e.mind() && e.resizes == 1,
-                    "growth margin ignored the refill cushion");
-            e.host = (uint64_t(4) << 30) + (uint64_t(768) << 20) + 1;
+                    "sub-1024 MiB (512 headroom + 512 margin) growth delta should not thrash cache");
+            e.host = (uint64_t(4) << 30) + (uint64_t(1024) << 20) + 1;
             require(!e.mind() && e.resizes == 1, "cache grew on its first high-headroom observation");
             e.host = (uint64_t(4) << 30) + (uint64_t(64) << 10);
             require(!e.mind(), "small headroom changed the cache");
-            e.host = (uint64_t(4) << 30) + (uint64_t(768) << 20) + 1;
+            e.host = (uint64_t(4) << 30) + (uint64_t(1024) << 20) + 1;
             require(!e.mind() && e.resizes == 1, "low headroom did not reset growth hysteresis");
             require(e.mind() && e.resizes == 2, "two high-headroom boundaries did not grow the cache");
             e.freeze_policy(); e.host = 0;
@@ -2099,29 +2373,40 @@ int main() {
             require(p16.mind() && p16.resizes == 2 && p16.resized_to == cap16 - used_dense,
                     "16 GiB metal_mind_memory did not shrink cache to 48% cap");
 
-            // Small fluctuation (< 1 GiB gap, e.g. 850 MiB) on 16 GiB Mac still requires 2 consecutive samples
-            // (and resets on dip) so normal headroom jitter never causes cache thrashing.
+            // Small fluctuation (< 1 GiB gap, e.g. 850 MiB) on 16 GiB Mac stays inside the 512 MiB grow headroom +
+            // 512 MiB growth margin deadband; a >= 1024 MiB gap requires 2 consecutive samples (and resets on dip)
+            // and grows leaving >= 512 MiB safety headroom below cap16 - used_dense.
             const size_t small_gap_cache = (cap16 - used_dense) - size_t(850) * kMiB;
             p16.set_cache_bytes(small_gap_cache);
             p16.mock_metal_used = used_dense + small_gap_cache;
             p16.host = 8 * kGiB;
+            require(!p16.mind() && !p16.mind() && p16.resizes == 2,
+                    "16 GiB cache grew inside 512 MiB headroom + 512 MiB growth deadband");
+            const size_t growable_cache = (cap16 - used_dense) - size_t(1200) * kMiB;
+            p16.set_cache_bytes(growable_cache);
+            p16.mock_metal_used = used_dense + growable_cache;
+            p16.host = 8 * kGiB;
             require(!p16.mind() && p16.resizes == 2,
-                    "16 GiB cache grew on first sample for small (< 1 GiB) gap");
+                    "16 GiB cache grew on first sample instead of requiring 2-sample confirmation");
             p16.host = 1536 * kMiB + 64 * kMiB; // dip below growth margin resets debounce
             require(!p16.mind() && p16.resizes == 2, "16 GiB low headroom should not resize");
             p16.host = 8 * kGiB;
             require(!p16.mind() && p16.resizes == 2, "16 GiB dip did not reset 2-sample growth debounce");
-            require(p16.mind() && p16.resizes == 3 && p16.resized_to == cap16 - used_dense,
-                    "16 GiB cache did not grow cleanly to 48% cap on second consecutive sample");
+            require(p16.mind() && p16.resizes == 3 &&
+                        p16.resized_to == (cap16 - used_dense) - strata::poly::kMetalGrowHeadroomBytes,
+                    "16 GiB cache did not grow cleanly with 512 MiB safety headroom on second consecutive sample");
 
-            // Severe under-fill (>= 1 GiB gap, e.g. 2.7 GiB held vs 5.26 GiB cap) recovers IMMEDIATELY on the
-            // 1st healthy sample so Request #1 does not stay stuck underfilled.
+            // Large under-fill (>= 2 GiB gap) on <= 24 GiB Mac still requires 2 calm samples and grows in damped
+            // 1 GiB steps (never bypassing confirmation or slamming full cap in one shot).
             const size_t underfilled_cache = size_t(2700) * kMiB;
             p16.set_cache_bytes(underfilled_cache);
             p16.mock_metal_used = used_dense + underfilled_cache;
             p16.host = 8 * kGiB;
-            require(p16.mind() && p16.resizes == 4 && p16.resized_to == cap16 - used_dense,
-                    "16 GiB severe under-fill (>= 1 GiB gap) did not recover on 1st healthy sample");
+            require(!p16.mind() && p16.resizes == 3,
+                    "16 GiB Mac must not bypass 2-sample confirmation on large underfill");
+            require(p16.mind() && p16.resizes == 4 &&
+                        p16.resized_to == underfilled_cache + strata::poly::kMetalMaxGrowStepBytes,
+                    "16 GiB under-fill did not recover in damped 1 GiB step on 2nd healthy sample");
             // Post-refill cushion (256 MiB below cap) stays quiet without thrashing.
             p16.set_cache_bytes((cap16 - used_dense) - size_t(256) * kMiB);
             p16.mock_metal_used = used_dense + ((cap16 - used_dense) - size_t(256) * kMiB);
@@ -2192,6 +2477,8 @@ int main() {
             s16.mock_metal_used = 2939 * kMiB;
             s16.host = 1200 * kMiB;
             s16.small_host = 4062 * kMiB;
+            require(s16.effective_host_avail_bytes() == s16.small_host,
+                    "small balanced host policy must count reclaimable memory");
             require(s16.headroom() == 4062 * kMiB - 1536 * kMiB,
                     "16 GiB headroom did not use metal_small_ram_host_avail()");
 
@@ -2219,6 +2506,7 @@ int main() {
             big.total_ram = 32 * kGiB;
             big.host = 5 * kGiB;
             big.small_host = 12 * kGiB;
+            require(big.effective_host_avail_bytes() == big.host, "large hosts must use system availability");
             require(big.headroom() == 1 * kGiB, "> 24 GiB Mac wrongly used small-RAM availability");
 
             // fill_expert_cache() reduced 128 MiB initial cushion on <= 24 GiB vs unchanged 512 MiB on > 24 GiB:
@@ -2405,6 +2693,69 @@ int main() {
                 b.set_batched_fixture(/*enable_mmq=*/false, false, false, false);
                 require(!b.test_batched(26) && !b.test_batched(32),
                         "disabled mmq_ must keep batched() false");
+            }
+
+            // Fix 1C: Engine::trim() skips redundant drop_pages() for unchanged resident slots, honors invalidation
+            // and eviction/re-upload to the same address, and bypasses the latch while mapper_ is still running.
+            {
+                MemoryEngine t;
+                uint8_t dummy_slots[4]{};
+                t.set_trim_fixture(4, {&dummy_slots[0], &dummy_slots[1], &dummy_slots[2], nullptr});
+
+                // 1st trim() with mapper_done_=true drops the 3 resident slots and latches their pointers
+                t.trim();
+                require(t.test_trim_drop_calls() == 3, "1st trim() must drop all 3 resident slots once");
+                require(t.test_trim_dropped_slot().size() == 4 &&
+                        t.test_trim_dropped_slot()[0] == &dummy_slots[0] &&
+                        t.test_trim_dropped_slot()[1] == &dummy_slots[1] &&
+                        t.test_trim_dropped_slot()[2] == &dummy_slots[2] &&
+                        t.test_trim_dropped_slot()[3] == nullptr,
+                        "1st trim() must record dropped pointers for resident slots and nullptr for cold slots");
+
+                // 2nd trim() with unchanged slots makes 0 drop_pages() calls
+                t.trim();
+                require(t.test_trim_drop_calls() == 3, "2nd trim() with unchanged slots must skip drop_pages()");
+
+                // Explicit invalidation forces re-drop on the invalidated slot only
+                t.test_invalidate_trim_dropped(0, 1);
+                require(t.test_trim_dropped_slot()[1] == nullptr, "invalidate_trim_dropped must clear slot 1");
+                t.trim();
+                require(t.test_trim_drop_calls() == 4 && t.test_trim_dropped_slot()[1] == &dummy_slots[1],
+                        "trim() after invalidation must re-drop only the invalidated slot");
+
+                // Eviction (slot -> nullptr) clears latch during trim(), so re-upload to the SAME address re-drops
+                t.set_trim_slot(2, nullptr);
+                t.trim();
+                require(t.test_trim_drop_calls() == 4 && t.test_trim_dropped_slot()[2] == nullptr,
+                        "trim() must clear trim_dropped_slot_ for evicted slot");
+                t.set_trim_slot(2, &dummy_slots[2]);
+                t.trim();
+                require(t.test_trim_drop_calls() == 5 && t.test_trim_dropped_slot()[2] == &dummy_slots[2],
+                        "trim() must re-drop an expert re-uploaded into the same slot address");
+
+                // While mapper_ is active (mapper_done_=false), trim() must NOT skip or latch trim_dropped_slot_
+                t.set_mapper_done(false);
+                t.trim();
+                require(t.test_trim_drop_calls() == 8 &&
+                        t.test_trim_dropped_slot()[0] == nullptr &&
+                        t.test_trim_dropped_slot()[1] == nullptr &&
+                        t.test_trim_dropped_slot()[2] == nullptr,
+                        "trim() while mapper_done_=false must drop all resident slots and clear their latch");
+                t.trim();
+                require(t.test_trim_drop_calls() == 11,
+                        "repeated trim() while mapper_done_=false must keep dropping until mapper_ finishes");
+
+                // Once mapper_ completes, next trim() drops once & latches, and the following trim() skips all
+                t.set_mapper_done(true);
+                t.trim();
+                require(t.test_trim_drop_calls() == 14 &&
+                        t.test_trim_dropped_slot()[0] == &dummy_slots[0] &&
+                        t.test_trim_dropped_slot()[1] == &dummy_slots[1] &&
+                        t.test_trim_dropped_slot()[2] == &dummy_slots[2],
+                        "1st trim() after mapper_ finishes must drop and latch all resident slots");
+                t.trim();
+                require(t.test_trim_drop_calls() == 14,
+                        "2nd trim() after mapper_ finishes must skip all latched slots");
             }
         }
         {
@@ -3903,12 +4254,16 @@ int main() {
             const auto v_comp = MemoryEngine::eval_small_ram_vm(800 * kMiB, total16, 3 * kGiB, 5 * kGiB, 8 * kGiB, 0);
             require(v_comp && *v_comp == 800 * kMiB, "wired + compressor > 65% must fall back to file-backed avail");
 
-            // 2. metal_small_ram_cap_for: calm static swap in [4, 6.5) GiB trims gently (<= 768 MiB); growing or >= 6.5 GiB trims aggressively.
+            // 2. metal_small_ram_cap_for: calm static swap in [4, 6.5) GiB trims gently (<= 768 MiB); mild growing swap
+            //    below calm ceiling stays bounded at <= 1 GiB; severe swapout thrash or swap >= 6.5 GiB trims -2 GiB.
             require(MemoryEngine::eval_small_ram_cap_for(total16, 3 * kGiB, false) == cap16, "swap < 4 GiB should keep 48% cap");
             require(MemoryEngine::eval_small_ram_cap_for(total16, 5 * kGiB, false) == cap16 - 512 * kMiB, "calm 5 GiB swap should trim 512 MiB");
             require(MemoryEngine::eval_small_ram_cap_for(total16, calm_ceil - 1, false) == cap16 - 768 * kMiB, "calm 6.5 GiB - 1 swap should cap trim at 768 MiB");
             require(MemoryEngine::eval_small_ram_cap_for(total16, calm_ceil, false) == cap16 - 2 * kGiB, "swap == 6.5 GiB must enforce aggressive -2 GiB trim");
-            require(MemoryEngine::eval_small_ram_cap_for(total16, 5 * kGiB, true) == cap16 - 2 * kGiB, "growing 5 GiB swap must enforce aggressive -2 GiB trim");
+            require(MemoryEngine::eval_small_ram_cap_for(total16, 5 * kGiB, true, 0, false) == cap16 - 1024 * kMiB,
+                    "mild growing 5 GiB swap below calm ceiling should apply bounded -1 GiB trim");
+            require(MemoryEngine::eval_small_ram_cap_for(total16, 5 * kGiB, true, 0, true) == cap16 - 2 * kGiB,
+                    "severe swapout thrash at 5 GiB swap must enforce aggressive -2 GiB trim");
 
             // 3. Overflow-safe metal_swap_is_growing().
             const MemoryEngine::MetalVmStats vm_flat{2 * kGiB, 2 * kGiB, 5 * kGiB, 5 * kGiB, true};
@@ -4000,23 +4355,28 @@ int main() {
                 require(!sw.mind() && !sw.mind() && !sw.mind() && sw.resizes == 0,
                         "metal_mind_memory() grew cache while wired + compressor > 65% RAM");
 
-                // Calm static mid-swap (3.5 GiB flat, wired+comp <= 65%): recovers on 2nd consecutive non-growing sample.
+                // Calm static mid-swap (3.5 GiB flat, wired+comp <= 65%): recovers by damped 1 GiB step on 2nd calm sample.
                 sw.set_swap_baseline(3500 * kMiB, 3500 * kMiB);
                 sw.mock_vm_stats = {2500 * kMiB, 1000 * kMiB, 8 * kGiB, 3500 * kMiB, true};
                 require(!sw.mind() && sw.resizes == 0,
                         "calm static mid-swap must require 2 consecutive samples before growing");
-                require(sw.mind() && sw.resizes == 1 && sw.resized_to == cap16 - dense_b,
-                        "calm static mid-swap did not recover on 2nd consecutive non-growing sample");
+                require(sw.mind() && sw.resizes == 1 &&
+                            sw.resized_to == 3000 * kMiB + strata::poly::kMetalMaxGrowStepBytes,
+                        "calm static mid-swap did not recover in damped 1 GiB step on 2nd consecutive non-growing sample");
 
-                // Clean Mac (swap < 2 GiB, wired + compressor <= 65%): severe underfill recovers on 1st sample!
+                // Clean 16 GiB Mac (swap < 2 GiB, wired + compressor <= 65%): still requires 2 calm samples & damped step.
                 sw.set_cache_bytes(3000 * kMiB);
                 sw.mock_metal_used = dense_b + 3000 * kMiB;
                 sw.mock_vm_stats = {2500 * kMiB, 1000 * kMiB, 8 * kGiB, 512 * kMiB, true};
-                require(sw.mind() && sw.resizes == 2 && sw.resized_to == cap16 - dense_b,
-                        "clean 16 GiB Mac did not recover expert cache on 1st sample after pressure cleared");
+                require(!sw.mind() && sw.resizes == 1,
+                        "16 GiB Mac must require 2 calm samples even at low swap");
+                require(sw.mind() && sw.resizes == 2 &&
+                            sw.resized_to == 3000 * kMiB + strata::poly::kMetalMaxGrowStepBytes,
+                        "clean 16 GiB Mac did not recover expert cache by damped 1 GiB step after pressure cleared");
 
-                // Severe swap (7.5 GiB): trims cap by 2 GiB -> shrinks cleanly once, then stays stable.
-                sw.mock_metal_used = dense_b + sw.resized_to;
+                // Severe swap (7.5 GiB, pressure unknown -> calm ceiling 6.5 GiB): trims cap by 2 GiB -> shrinks once.
+                sw.set_cache_bytes(cap16 - dense_b);
+                sw.mock_metal_used = cap16;
                 sw.mock_vm_stats = {2500 * kMiB, 6500 * kMiB, 8 * kGiB, 7500 * kMiB, true};
                 const size_t expect_sw_target = (cap16 - 2 * kGiB) - dense_b;
                 require(sw.mind() && sw.resizes == 3 && sw.resized_to == expect_sw_target,
@@ -4039,6 +4399,596 @@ int main() {
             require(MemoryEngine::eval_adaptive_swap_cap(16, 4096 * kMiB, 1024 * kMiB, 0) == 16, "above soft_hi keeps base_cap");
             require(MemoryEngine::eval_adaptive_swap_cap(16, std::nullopt, 1024 * kMiB, 0) == 8, "unknown avail caps at 8");
             require(MemoryEngine::eval_adaptive_swap_cap(16, 4096 * kMiB, UINT64_MAX - 10, 0) == 0, "overflow-safe min_free must not wrap");
+
+            // 6. Pressure-aware static-swap budgeting on <= 24 GiB Metal Macs (XNU pressure_level + swapout thrash).
+            //    NORMAL (1) and steady-state WARN (2) share the 12 GiB calm ceiling when vm.valid && !swap_growing;
+            //    CRITICAL (4) is an immediate emergency even when !vm.valid; !vm.valid under 1/2 fails closed to 6.5 GiB.
+            {
+                constexpr uint64_t swap_8_5g = uint64_t(17) << 29;   // 8.5 GiB
+                constexpr uint64_t swap_12g = uint64_t(12) << 30;    // 12 GiB
+
+                // 6a. metal_small_ram_avail_from_vm with pressure_level.
+                for (const uint32_t calm_lvl : {1u, 2u}) {
+                    const auto p_calm_85 = MemoryEngine::eval_small_ram_vm(
+                        800 * kMiB, total16, 2 * kGiB, 5 * kGiB, 2 * kGiB, swap_8_5g, calm_lvl);
+                    require(p_calm_85 && *p_calm_85 == 5 * kGiB,
+                            "NORMAL/WARN pressure with 8.5 GiB calm swap and healthy wired+comp should return reclaimable");
+                    const auto p_calm_12 = MemoryEngine::eval_small_ram_vm(
+                        800 * kMiB, total16, 2 * kGiB, 5 * kGiB, 2 * kGiB, swap_12g, calm_lvl);
+                    require(p_calm_12 && *p_calm_12 == 800 * kMiB,
+                            "NORMAL/WARN pressure with 12 GiB swap must fall back to conservative file-backed avail");
+                }
+                for (const uint64_t low_sw : {uint64_t(0), 2 * kGiB}) {
+                    const auto p_crit = MemoryEngine::eval_small_ram_vm(
+                        800 * kMiB, total16, 2 * kGiB, 5 * kGiB, 2 * kGiB, low_sw, /*pressure_level=*/4);
+                    require(p_crit && *p_crit == 800 * kMiB,
+                            "CRITICAL pressure must fall back to conservative file-backed avail even at low swap");
+                }
+
+                // 6b. metal_small_ram_cap_for with pressure_level.
+                for (const uint32_t calm_lvl : {1u, 2u}) {
+                    require(MemoryEngine::eval_small_ram_cap_for(total16, 2 * kGiB, false, calm_lvl) == cap16,
+                            "NORMAL/WARN pressure at 2 GiB calm swap should keep full 48% cap");
+                    require(MemoryEngine::eval_small_ram_cap_for(total16, swap_8_5g, false, calm_lvl) == cap16 - 1024 * kMiB,
+                            "NORMAL/WARN pressure with calm 8.5 GiB swap should trim gently by 1024 MiB");
+                    require(MemoryEngine::eval_small_ram_cap_for(total16, swap_12g, false, calm_lvl) == cap16 - 2 * kGiB,
+                            "NORMAL/WARN pressure with 12 GiB swap must enforce aggressive -2 GiB trim");
+                    require(MemoryEngine::eval_small_ram_cap_for(total16, swap_8_5g, true, calm_lvl, false) ==
+                                cap16 - 1024 * kMiB,
+                            "NORMAL/WARN pressure with mild swap_growing below 12 GiB must stay bounded at -1 GiB");
+                    require(MemoryEngine::eval_small_ram_cap_for(total16, swap_8_5g, true, calm_lvl, true) ==
+                                cap16 - 2 * kGiB,
+                            "NORMAL/WARN pressure with severe swapout thrash must enforce aggressive -2 GiB trim");
+                }
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 0, false, 4) == cap16 - 1 * kGiB,
+                        "CRITICAL pressure at 0 swap must trim by 1 GiB");
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 2 * kGiB, false, 4) == cap16 - 1 * kGiB,
+                        "CRITICAL pressure at 2 GiB swap must trim by 1 GiB");
+                require(MemoryEngine::eval_small_ram_cap_for(total16, 5 * kGiB, false, 4) == cap16 - 2 * kGiB,
+                        "CRITICAL pressure at 5 GiB swap must trim by 2 GiB");
+
+                // metal_small_ram_cap() honors vm.pressure_level (1 or 2 -> gentle -1 GiB when valid; 4 -> emergency).
+                MemoryEngine cap_eng;
+                cap_eng.total_ram = total16;
+                for (const uint32_t calm_lvl : {1u, 2u}) {
+                    cap_eng.mock_vm_stats = {2 * kGiB, 2 * kGiB, 5 * kGiB, swap_8_5g, true, calm_lvl, 0};
+                    require(cap_eng.small_cap() == cap16 - 1024 * kMiB,
+                            "metal_small_ram_cap() must use gentle -1 GiB trim for calm 8.5 GiB swap under NORMAL/WARN");
+                }
+                cap_eng.mock_vm_stats = {0, 0, 0, 2 * kGiB, /*valid=*/false, /*pressure_level=*/4, 0};
+                require(cap_eng.small_cap() == cap16 - 1 * kGiB,
+                        "metal_small_ram_cap() must trigger CRITICAL trim even when !vm.valid");
+
+                // 6c. metal_swap_is_growing() active swapout_bytes thrash detection & overflow safety.
+                const MemoryEngine::MetalVmStats vm_thrash{
+                    2 * kGiB, 2 * kGiB, 5 * kGiB, 8 * kGiB, true, 2, 500 * kMiB + 33 * kMiB};
+                require(MemoryEngine::eval_swap_is_growing(vm_thrash, 8 * kGiB, 8 * kGiB, 500 * kMiB),
+                        "WARN with flat 8 GiB swap +33 MiB swapout jump must detect thrashing");
+                const MemoryEngine::MetalVmStats vm_mild_so{
+                    2 * kGiB, 2 * kGiB, 5 * kGiB, 8 * kGiB, true, 2, 500 * kMiB + 16 * kMiB};
+                require(!MemoryEngine::eval_swap_is_growing(vm_mild_so, 8 * kGiB, 8 * kGiB, 500 * kMiB),
+                        "flat 8 GiB swap with +16 MiB swapout must not trigger thrashing");
+                const MemoryEngine::MetalVmStats vm_so_ovf{
+                    2 * kGiB, 2 * kGiB, 5 * kGiB, 8 * kGiB, true, 1, UINT64_MAX - 16};
+                require(!MemoryEngine::eval_swap_is_growing(vm_so_ovf, 8 * kGiB, 8 * kGiB, UINT64_MAX - 8),
+                        "overflow-safe swapout growth check must not wrap when prev > cur");
+                require(!MemoryEngine::eval_swap_is_growing(vm_so_ovf, 8 * kGiB, 8 * kGiB, UINT64_MAX),
+                        "unset prev_swapout (UINT64_MAX) must not trigger thrashing");
+
+                // 6d. metal_pool_reseed_allowed() + rekeep()/pool_reseed() E2E under pressure_level & swapout.
+                const char* preason = nullptr;
+                for (const uint32_t calm_lvl : {1u, 2u}) {
+                    const MemoryEngine::MetalVmStats vm_calm_85{
+                        2 * kGiB, 2 * kGiB, 5 * kGiB, swap_8_5g, true, calm_lvl, 100 * kMiB};
+                    require(MemoryEngine::eval_pool_reseed_allowed(
+                                false, 2 * kGiB, 1280 * kMiB, total16, vm_calm_85, swap_8_5g, swap_8_5g,
+                                &preason, 100 * kMiB) && !preason,
+                            "NORMAL/WARN pressure + calm 8.5 GiB swap + flat swapout must allow pool_reseed");
+
+                    const MemoryEngine::MetalVmStats vm_calm_12{
+                        2 * kGiB, 2 * kGiB, 5 * kGiB, swap_12g, true, calm_lvl, 100 * kMiB};
+                    require(!MemoryEngine::eval_pool_reseed_allowed(
+                                false, 2 * kGiB, 1280 * kMiB, total16, vm_calm_12, swap_12g, swap_12g,
+                                &preason, 100 * kMiB) && std::strcmp(preason, "swap>=12GiB") == 0,
+                            "NORMAL/WARN pressure + 12 GiB swap must deny with swap>=12GiB");
+
+                    // !vm.valid with pressure_level == 1 or 2 must fail closed to 6.5 GiB ceiling.
+                    const MemoryEngine::MetalVmStats vm_calm_invalid{
+                        0, 0, 0, swap_8_5g, /*valid=*/false, calm_lvl, 0};
+                    require(!MemoryEngine::eval_pool_reseed_allowed(
+                                false, 2 * kGiB, 1280 * kMiB, total16, vm_calm_invalid, swap_8_5g, swap_8_5g,
+                                &preason, 0) && std::strcmp(preason, "swap>=6.5GiB") == 0,
+                            "NORMAL/WARN pressure with !vm.valid must stay at conservative 6.5 GiB ceiling (deny 8.5 GiB)");
+                    cap_eng.mock_vm_stats = vm_calm_invalid;
+                    require(cap_eng.small_cap() == cap16 - 2 * kGiB,
+                            "metal_small_ram_cap() must fail closed to -2 GiB trim when !vm.valid under NORMAL/WARN");
+                }
+
+                // CRITICAL (4) denies with vm-pressure whether vm.valid is true or false.
+                const MemoryEngine::MetalVmStats vm_crit_reseed{
+                    2 * kGiB, 2 * kGiB, 5 * kGiB, 2 * kGiB, true, 4, 100 * kMiB};
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_crit_reseed, 2 * kGiB, 2 * kGiB,
+                            &preason, 100 * kMiB) && std::strcmp(preason, "vm-pressure") == 0,
+                        "CRITICAL pressure must deny with vm-pressure");
+
+                const MemoryEngine::MetalVmStats vm_crit_invalid{
+                    0, 0, 0, 0, /*valid=*/false, /*pressure_level=*/4, 0};
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_crit_invalid, 0, 0,
+                            &preason, 0) && std::strcmp(preason, "vm-pressure") == 0,
+                        "CRITICAL pressure with !vm.valid must still deny with vm-pressure");
+
+                // WARN (2) WITH active swapout_bytes jump (+33 MiB) triggers swap-growing deny.
+                const MemoryEngine::MetalVmStats vm_warn_so_jump{
+                    2 * kGiB, 2 * kGiB, 5 * kGiB, swap_8_5g, true, 2, 133 * kMiB};
+                require(!MemoryEngine::eval_pool_reseed_allowed(
+                            false, 2 * kGiB, 1280 * kMiB, total16, vm_warn_so_jump, swap_8_5g, swap_8_5g,
+                            &preason, 100 * kMiB) && std::strcmp(preason, "swap-growing") == 0,
+                        "WARN + flat 8.5 GiB swap + swapout jump > 32 MiB must deny with swap-growing");
+
+                // E2E rekeep() + pool_reseed(): calm 8.5 GiB under WARN (2) allows both and leaves baselines untouched.
+                MemoryEngine prs;
+                prs.total_ram = total16;
+                prs.setup_bounded_reseed_pool(1280 * kMiB, 4, size_t(1) << 20);
+                prs.set_swap_baseline(swap_8_5g, swap_8_5g, 100 * kMiB);
+                prs.host = 850 * kMiB;
+                prs.small_host = 4000 * kMiB;
+                prs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, swap_8_5g, true, 2, 100 * kMiB};
+                prs.call_rekeep();
+                require(!prs.rekeep_backed_off_flag(),
+                        "rekeep() must allow calm 8.5 GiB swap under steady-state WARN pressure");
+                require(prs.swap_prev() == swap_8_5g && prs.swap_low() == swap_8_5g &&
+                            prs.swapout_prev() == 100 * kMiB,
+                        "rekeep() must not mutate swap or swapout baseline");
+                prs.call_pool_reseed();
+                require(prs.reseed_skips() == 0 && prs.last_reseed_fills() == 4 &&
+                            prs.swapout_prev() == 100 * kMiB,
+                        "pool_reseed() must succeed under steady-state WARN calm 8.5 GiB swap and preserve swapout_prev");
+
+                // E2E CRITICAL (4) pressure denies rekeep() and skips pool_reseed() (both via backoff and directly).
+                prs.set_reseed_fixture(1280 * kMiB, 4096);
+                prs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, 2 * kGiB, true, 4, 100 * kMiB};
+                prs.call_rekeep();
+                require(prs.rekeep_backed_off_flag() && prs.swapout_prev() == 100 * kMiB,
+                        "rekeep() must back off under CRITICAL pressure without mutating swapout_prev");
+                prs.call_pool_reseed();
+                require(prs.reseed_skips() == 1 && prs.swapout_prev() == 100 * kMiB,
+                        "pool_reseed() must skip after CRITICAL rekeep() backoff");
+                prs.set_reseed_fixture(1280 * kMiB, 4096);
+                prs.call_pool_reseed();
+                require(prs.reseed_skips() == 2 && prs.swapout_prev() == 100 * kMiB,
+                        "pool_reseed() must directly skip under CRITICAL pressure without mutating swapout_prev");
+
+                // E2E WARN (2) + active swapout jump (> 32 MiB) denies rekeep() and skips pool_reseed().
+                prs.set_reseed_fixture(1280 * kMiB, 4096);
+                prs.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, swap_8_5g, true, 2, 133 * kMiB};
+                prs.call_rekeep();
+                require(prs.rekeep_backed_off_flag() && prs.swapout_prev() == 100 * kMiB,
+                        "rekeep() must back off on WARN + swapout jump without mutating swapout_prev");
+                prs.call_pool_reseed();
+                require(prs.reseed_skips() == 3 && prs.swapout_prev() == 100 * kMiB,
+                        "pool_reseed() must skip after swapout-jump rekeep() backoff");
+                prs.set_reseed_fixture(1280 * kMiB, 4096);
+                prs.call_pool_reseed();
+                require(prs.reseed_skips() == 4 && prs.swapout_prev() == 100 * kMiB,
+                        "pool_reseed() must directly skip on WARN + swapout jump without mutating swapout_prev");
+
+                // 6e. metal_mind_memory() under NORMAL/WARN 8.5 GiB calm swap vs CRITICAL pressure vs swapout jump.
+                MemoryEngine pm;
+                pm.total_ram = total16;
+                pm.policy_fixture();
+                const size_t dense_b = 2200 * kMiB;
+                pm.set_cache_bytes(2000 * kMiB);
+                pm.mock_metal_used = dense_b + 2000 * kMiB;
+                pm.host = 8 * kGiB;
+                pm.small_host = 8 * kGiB;
+                pm.set_swap_baseline(swap_8_5g, swap_8_5g, 100 * kMiB);
+
+                // Steady-state WARN (2) + 8.5 GiB calm static swap + flat swapout: recovers in damped 1 GiB step on 2nd calm sample.
+                pm.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, swap_8_5g, true, 2, 100 * kMiB};
+                require(!pm.mind() && pm.resizes == 0,
+                        "WARN 8.5 GiB calm swap must require 2 consecutive calm samples before growing");
+                const size_t expect_step_target = 2000 * kMiB + strata::poly::kMetalMaxGrowStepBytes;
+                require(pm.mind() && pm.resizes == 1 && pm.resized_to == expect_step_target,
+                        "WARN 8.5 GiB calm swap did not recover cache by damped 1 GiB step");
+
+                // NORMAL (1) + 8.5 GiB calm static swap also recovers smoothly.
+                pm.set_cache_bytes(2000 * kMiB);
+                pm.mock_metal_used = dense_b + 2000 * kMiB;
+                pm.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, swap_8_5g, true, 1, 100 * kMiB};
+                require(!pm.mind() && pm.resizes == 1,
+                        "NORMAL 8.5 GiB calm swap must require 2 consecutive calm samples before growing");
+                require(pm.mind() && pm.resizes == 2 && pm.resized_to == expect_step_target,
+                        "NORMAL 8.5 GiB calm swap did not recover cache by damped 1 GiB step");
+
+                // WARN (2) + active swapout jump (+64 MiB/sample) with flat 8.5 GiB swap blocks growth & shrinks if above -2 GiB cap!
+                pm.set_cache_bytes(2000 * kMiB);
+                pm.mock_metal_used = dense_b + 2000 * kMiB;
+                pm.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, swap_8_5g, true, 2, 164 * kMiB};
+                require(!pm.mind() && pm.resizes == 2 && pm.swapout_prev() == 164 * kMiB,
+                        "WARN + active swapout jump must block cache growth and advance swapout_prev");
+                pm.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, swap_8_5g, true, 2, 228 * kMiB};
+                require(!pm.mind() && pm.resizes == 2 && pm.swapout_prev() == 228 * kMiB,
+                        "sustained WARN + swapout jump must keep blocking cache growth");
+
+                // CRITICAL (4) pressure blocks growth even with low 2 GiB swap and flat swapout (both valid & !valid).
+                pm.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, 2 * kGiB, true, 4, 228 * kMiB};
+                require(!pm.mind() && !pm.mind() && !pm.mind() && pm.resizes == 2,
+                        "CRITICAL pressure must block cache growth even at low swap");
+                pm.mock_vm_stats = {0, 0, 0, 0, /*valid=*/false, /*pressure_level=*/4, 0};
+                require(!pm.mind() && !pm.mind() && !pm.mind() && pm.resizes == 2,
+                        "CRITICAL pressure with !vm.valid must block cache growth");
+
+                // CRITICAL (4) pressure shrinks cache when held exceeds the CRITICAL-trimmed cap by >= 512 MiB.
+                pm.set_cache_bytes(cap16 - dense_b);
+                pm.mock_metal_used = cap16;
+                pm.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, 2 * kGiB, true, 4, 228 * kMiB};
+                require(pm.mind() && pm.resizes == 3 && pm.resized_to == (cap16 - 1 * kGiB) - dense_b,
+                        "CRITICAL pressure must shrink cache down to CRITICAL-trimmed cap");
+
+                // !vm.valid && pressure_level in {1, 2} at 8.5 GiB swap must fail closed (block growth at 6.5 GiB ceiling).
+                for (const uint32_t calm_lvl : {1u, 2u}) {
+                    pm.set_cache_bytes(2000 * kMiB);
+                    pm.mock_metal_used = dense_b + 2000 * kMiB;
+                    pm.mock_vm_stats = {0, 0, 0, swap_8_5g, /*valid=*/false, calm_lvl, 0};
+                    require(!pm.mind() && !pm.mind() && !pm.mind() && pm.resizes == 3,
+                            "NORMAL/WARN pressure with !vm.valid must block growth at 8.5 GiB swap");
+                }
+
+                // 6f. Mid-generation ping-pong protection: allow_grow=false dispatch, 500 ms rate-limiter,
+                //     hard-emergency-only mid-gen shrink, baseline discipline, post-resize VM re-baseline,
+                //     30 s post-shrink growth cooldown, 5 s growth-sample spacing, 16 GiB ping-pong replay,
+                //     and metal_cover() secondary hardening.
+                {
+                    constexpr uint64_t swap_7_3g = uint64_t(7475) * kMiB;   // ~7.3 GiB
+                    const size_t dense_pp = 2200 * kMiB;
+                    const size_t calm_cap_cache = (cap16 - 1024 * kMiB) - dense_pp;   // ~4,640 MiB (total cap ~6,840 MiB)
+                    const size_t trim_cap_cache = (cap16 - 2048 * kMiB) - dense_pp;   // ~3,616 MiB (total cap ~5,816 MiB)
+
+                    // (1) mind_at(t, false) / mind_card_at(t, false) NEVER grows (even with huge gap + healthy VM + 60s
+                    //     elapsed) and does NOT advance metal_growth_samples_.
+                    {
+                        MemoryEngine mg;
+                        mg.total_ram = total16;
+                        mg.policy_fixture();
+                        mg.set_cache_bytes(2000 * kMiB);
+                        mg.mock_metal_used = dense_pp + 2000 * kMiB;
+                        mg.host = 8 * kGiB;
+                        mg.small_host = 8 * kGiB;
+                        mg.set_swap_baseline(3500 * kMiB, 3500 * kMiB, 100 * kMiB);
+                        mg.mock_vm_stats = {2000 * kMiB, 1000 * kMiB, 8 * kGiB, 3500 * kMiB, true, 1, 100 * kMiB};
+
+                        // Both direct metal_mind_memory(false) and mind_card_vram(false) must refuse to grow.
+                        require(!mg.mind_at(100000, /*allow_grow=*/false) && mg.resizes == 0 && mg.growth_samples() == 0,
+                                "6f.1: mind_at(false) unexpectedly grew or advanced growth_samples");
+                        require(!mg.mind_card_at(160000, /*allow_grow=*/false) && mg.resizes == 0 && mg.growth_samples() == 0,
+                                "6f.1: mind_card_vram(false) did not forward allow_grow=false to metal_mind_memory");
+
+                        // Even with 0 swap (severe_underfill >= 1 GiB) and 60s elapsed, allow_grow=false must never grow.
+                        mg.mock_vm_stats = {2000 * kMiB, 1000 * kMiB, 8 * kGiB, 0, true, 1, 100 * kMiB};
+                        require(!mg.mind_at(220000, /*allow_grow=*/false) && mg.resizes == 0 && mg.growth_samples() == 0,
+                                "6f.1: mind_at(false) unexpectedly grew on severe underfill");
+
+                        // Back to static mid-swap (2-sample growth): verify growth_samples_ stayed 0 so 1st true call only arms sample 1.
+                        mg.mock_vm_stats = {2000 * kMiB, 1000 * kMiB, 8 * kGiB, 3500 * kMiB, true, 1, 100 * kMiB};
+                        require(!mg.mind_at(280000, /*allow_grow=*/true) && mg.resizes == 0 && mg.growth_samples() == 1,
+                                "6f.1: mid-gen calls polluted metal_growth_samples_");
+                    }
+
+                    // (2) mind_at(t, false) rate-limits polls within 500 ms (zero syscalls, zero baseline mutation).
+                    {
+                        MemoryEngine rl;
+                        rl.total_ram = total16;
+                        rl.policy_fixture();
+                        rl.set_cache_bytes(calm_cap_cache);
+                        rl.mock_metal_used = dense_pp + calm_cap_cache;
+                        rl.host = 8 * kGiB;
+                        rl.small_host = 8 * kGiB;
+                        rl.set_swap_baseline(swap_7_3g, swap_7_3g, 100 * kMiB);
+                        rl.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, swap_7_3g, true, 1, 100 * kMiB};
+
+                        rl.vm_stats_calls = 0;
+                        require(!rl.mind_at(100000, false) && rl.vm_stats_calls > 0 && rl.last_mid_poll_ms() == 100000,
+                                "6f.2: first mid-gen poll did not query VM stats");
+                        const unsigned calls_after_first = rl.vm_stats_calls;
+
+                        // Within 500 ms (even if pressure flips to CRITICAL=4): rate-limiter returns immediately with 0 VM queries.
+                        rl.mock_vm_stats.pressure_level = 4;
+                        require(!rl.mind_at(100000, false) && !rl.mind_at(100100, false) && !rl.mind_at(100499, false),
+                                "6f.2: mid-gen polls within 500 ms unexpectedly acted");
+                        require(rl.vm_stats_calls == calls_after_first && rl.resizes == 0,
+                                "6f.2: mid-gen polls within 500 ms unexpectedly invoked metal_vm_stats()");
+
+                        // At exactly +500 ms, poll executes and handles the CRITICAL emergency immediately.
+                        require(rl.mind_at(100500, false) && rl.vm_stats_calls > calls_after_first && rl.resizes == 1,
+                                "6f.2: mid-gen poll at +500 ms did not resume polling");
+                    }
+
+                    // (3) mind_at(t, false) does NOT shrink on non-emergency NORMAL/WARN 1 GiB swap_growing cap drop
+                    //     (6,840 -> 5,816 MiB) and preserves metal_swap*_prev_bytes_ so the next request-boundary
+                    //     mind_at(..., true) sees the true delta and shrinks once.
+                    for (const uint32_t non_crit : {1u, 2u}) {
+                        MemoryEngine df;
+                        df.total_ram = total16;
+                        df.policy_fixture();
+                        df.set_cache_bytes(calm_cap_cache);
+                        df.mock_metal_used = dense_pp + calm_cap_cache;
+                        df.host = 8 * kGiB;
+                        df.small_host = 8 * kGiB;
+                        df.set_swap_baseline(swap_7_3g, swap_7_3g, 200 * kMiB);
+                        // Severe swapout thrash (+140 MiB > 128 MiB threshold) under NORMAL/WARN -> small_cap drops 1 GiB!
+                        df.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, swap_7_3g + 140 * kMiB, true, non_crit, 340 * kMiB};
+
+                        require(!df.mind_at(100000, false) && df.resizes == 0,
+                                "6f.3: mid-gen NORMAL/WARN swap_growing trim must be deferred to request boundary");
+                        require(df.swap_prev() == swap_7_3g && df.swap_low() == swap_7_3g &&
+                                    df.swapout_prev() == 200 * kMiB,
+                                "6f.3: deferred mid-gen poll mutated VM swap baselines");
+                        // Subsequent mid-gen poll after 500 ms also defers and still preserves baselines.
+                        require(!df.mind_at(100600, false) && df.resizes == 0 &&
+                                    df.swapout_prev() == 200 * kMiB && df.swap_prev() == swap_7_3g,
+                                "6f.3: repeated mid-gen poll mutated VM swap baselines");
+
+                        // Request boundary mind_at(..., true) sees the untouched baseline, detects severe thrash, and shrinks once.
+                        require(df.mind_at(100700, true) && df.resizes == 1 && df.resized_to == trim_cap_cache,
+                                "6f.3: request-boundary mind_at(true) did not see preserved delta and shrink once");
+                        require(df.swapout_prev() == 340 * kMiB && df.swap_prev() == swap_7_3g + 140 * kMiB &&
+                                    df.swap_low() == swap_7_3g + 140 * kMiB,
+                                "6f.3: request-boundary shrink did not refresh VM baselines");
+                    }
+
+                    // (4) mind_at(t, false) DOES shrink immediately on hard emergency (CRITICAL=4 or target == 0) once
+                    //     past the 500 ms poll interval, and updates metal_last_mid_poll_ms_ to post_ms after rebuild.
+                    {
+                        // 4a. CRITICAL (4) emergency mid-gen shrink
+                        MemoryEngine em;
+                        em.total_ram = total16;
+                        em.policy_fixture();
+                        em.set_cache_bytes(calm_cap_cache);
+                        em.mock_metal_used = dense_pp + calm_cap_cache;
+                        em.host = 8 * kGiB;
+                        em.small_host = 8 * kGiB;
+                        em.set_swap_baseline(swap_7_3g, swap_7_3g, 200 * kMiB);
+                        em.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, swap_7_3g, true, 1, 200 * kMiB};
+
+                        require(!em.mind_at(100000, false) && em.resizes == 0, "6f.4a: calm initial mid-gen poll");
+                        em.on_resize = [&](size_t new_lim) {
+                            em.mock_metal_used = dense_pp + new_lim;
+                            em.mock_now_ms += 2000; // simulate 2 s SSD reload
+                        };
+                        em.mock_vm_stats.pressure_level = 4; // CRITICAL
+                        require(!em.mind_at(100400, false) && em.resizes == 0,
+                                "6f.4a: CRITICAL mid-gen poll inside 500 ms window must stay rate-limited");
+                        require(em.mind_at(100500, false) && em.resizes == 1 && em.resized_to == trim_cap_cache,
+                                "6f.4a: CRITICAL mid-gen poll at +500 ms did not shrink immediately");
+                        require(em.last_shrink_ms() == 102500 && em.last_mid_poll_ms() == 102500,
+                                "6f.4a: post-shrink timestamps did not capture post-rebuild clock");
+                        // Next mid-gen poll 499 ms after post_ms (102,999) is rate-limited; at 103,000 it polls.
+                        const unsigned calls_post = em.vm_stats_calls;
+                        require(!em.mind_at(102999, false) && em.vm_stats_calls == calls_post,
+                                "6f.4a: mid-gen rate-limiter did not measure from post-rebuild post_ms");
+                        require(!em.mind_at(103000, false) && em.vm_stats_calls > calls_post,
+                                "6f.4a: mid-gen poll did not resume 500 ms after post_ms");
+
+                        // 4b. target == 0 hard reserve deficit under NORMAL (1) pressure shrinks immediately mid-gen!
+                        MemoryEngine em0;
+                        em0.total_ram = total16;
+                        em0.policy_fixture();
+                        em0.set_cache_bytes(200 * kMiB);
+                        em0.mock_metal_used = dense_pp + 200 * kMiB;
+                        em0.host = 0;
+                        em0.small_host = 0;
+                        em0.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, 0, true, 1, 50 * kMiB};
+                        require(em0.mind_at(100000, false) && em0.resizes == 1 && em0.resized_to == 0,
+                                "6f.4b: target == 0 must shrink immediately mid-gen even under NORMAL pressure");
+                    }
+
+                    // (5) Post-resize VM baseline refresh (both shrink and grow): fill_expert_cache() mutating
+                    //     swapout_bytes (+128 MiB) & swap_used_bytes (+200 MiB) during rebuild is absorbed cleanly.
+                    {
+                        MemoryEngine rb;
+                        rb.total_ram = total16;
+                        rb.policy_fixture();
+                        rb.set_cache_bytes(calm_cap_cache);
+                        rb.mock_metal_used = dense_pp + calm_cap_cache;
+                        rb.host = 8 * kGiB;
+                        rb.small_host = 8 * kGiB;
+                        rb.set_swap_baseline(swap_7_3g, swap_7_3g, 100 * kMiB);
+                        rb.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, swap_7_3g, true, 2, 240 * kMiB};
+                        rb.on_resize = [&](size_t new_lim) {
+                            rb.mock_metal_used = dense_pp + new_lim;
+                            rb.mock_vm_stats.swapout_bytes += 128 * kMiB;
+                            rb.mock_vm_stats.swap_used_bytes += 200 * kMiB;
+                        };
+                        // Shrink rebuild adds +128 MiB swapouts and +200 MiB swap_used -> absorbed into all 3 baselines.
+                        require(rb.mind_at(100000, true) && rb.resizes == 1 && rb.resized_to == trim_cap_cache,
+                                "6f.5: shrink did not execute");
+                        const uint64_t post_shrink_sw = swap_7_3g + 200 * kMiB;
+                        const uint64_t post_shrink_so = (240 + 128) * kMiB;
+                        require(rb.swap_prev() == post_shrink_sw && rb.swap_low() == post_shrink_sw &&
+                                    rb.swapout_prev() == post_shrink_so,
+                                "6f.5: post-shrink baseline did not absorb rebuild swap/swapout delta");
+                        require(!MemoryEngine::eval_swap_is_growing(rb.mock_vm_stats, rb.swap_prev(), rb.swap_low(),
+                                                                    rb.swapout_prev()),
+                                "6f.5: next call after shrink would falsely report swap_growing");
+
+                        // Grow rebuild (after 30s cooldown + 2 calm samples >= 5s apart) also absorbs rebuild swap/swapout
+                        // and leaves >= 512 MiB grow headroom below calm_cap_cache.
+                        require(!rb.mind_at(130000, true) && rb.resizes == 1 && rb.growth_samples() == 1,
+                                "6f.5: 1st calm post-cooldown sample did not arm growth");
+                        require(rb.mind_at(135000, true) && rb.resizes == 2 &&
+                                    rb.resized_to == calm_cap_cache - strata::poly::kMetalGrowHeadroomBytes,
+                                "6f.5: 2nd calm sample (+5s) did not grow back cleanly with 512 MiB headroom");
+                        const uint64_t post_grow_sw = post_shrink_sw + 200 * kMiB;
+                        const uint64_t post_grow_so = post_shrink_so + 128 * kMiB;
+                        require(rb.swap_prev() == post_grow_sw && rb.swap_low() == post_grow_sw &&
+                                    rb.swapout_prev() == post_grow_so,
+                                "6f.5: post-grow baseline did not absorb rebuild swap/swapout delta");
+                        require(!MemoryEngine::eval_swap_is_growing(rb.mock_vm_stats, rb.swap_prev(), rb.swap_low(),
+                                                                    rb.swapout_prev()),
+                                "6f.5: next call after grow would falsely report swap_growing");
+                        // Follow-up boundary check stays completely quiet (no ping-pong shrink!).
+                        require(!rb.mind_at(140000, true) && rb.resizes == 2,
+                                "6f.5: follow-up check after grow spuriously shrank due to rebuild swapouts");
+                    }
+
+                    // (6) Shrink cooldown (30,000 ms): after shrink at t = 200,000, mind_at(210,000, true) and
+                    //     mind_at(229,999, true) do NOT grow even on severe_underfill >= 1 GiB (swap == 0); at 230,000
+                    //     growth becomes allowed. Also checks cooldown uses post-rebuild post_ms.
+                    {
+                        MemoryEngine cd;
+                        cd.total_ram = total16;
+                        cd.policy_fixture();
+                        cd.set_cache_bytes(cap16 - dense_pp);
+                        cd.mock_metal_used = cap16;
+                        cd.host = 8 * kGiB;
+                        cd.small_host = 8 * kGiB;
+                        cd.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, 2 * kGiB, true, 4, 100 * kMiB};
+
+                        require(cd.mind_at(200000, true) && cd.resizes == 1 && cd.last_shrink_ms() == 200000,
+                                "6f.6: initial shrink at t=200,000 failed");
+                        // Immediately clear pressure and drop cache way down (severe_underfill >= 2 GiB, swap == 0).
+                        cd.set_cache_bytes(2000 * kMiB);
+                        cd.mock_metal_used = dense_pp + 2000 * kMiB;
+                        cd.mock_vm_stats = {2000 * kMiB, 1000 * kMiB, 8 * kGiB, 0, true, 1, 100 * kMiB};
+
+                        require(!cd.mind_at(210000, true) && cd.resizes == 1 && cd.growth_samples() == 0,
+                                "6f.6: growth occurred during 30s post-shrink cooldown (t=210,000)");
+                        require(!cd.mind_at(229999, true) && cd.resizes == 1 && cd.growth_samples() == 0,
+                                "6f.6: growth occurred 1 ms before cooldown expiry (t=229,999)");
+                        // At exact 30,000 ms boundary on 16 GiB, sample 1 arms confirmation; +5s grows in 1 GiB step.
+                        require(!cd.mind_at(230000, true) && cd.resizes == 1 && cd.growth_samples() == 1,
+                                "6f.6: cooldown expiry did not arm 1st confirmation sample on 16 GiB (t=230,000)");
+                        require(cd.mind_at(235000, true) && cd.resizes == 2 &&
+                                    cd.resized_to == 2000 * kMiB + strata::poly::kMetalMaxGrowStepBytes,
+                                "6f.6: growth did not execute damped 1 GiB step on 2nd calm sample (t=235,000)");
+                    }
+
+                    // (7) Wall-clock growth sample spacing (5,000 ms): two mind_at(..., true) calls 200 ms apart
+                    //     (and at +4,999 ms) do NOT grow; a call >= 5,000 ms later grows cleanly.
+                    {
+                        MemoryEngine sp;
+                        sp.total_ram = total16;
+                        sp.policy_fixture();
+                        // Static mid-swap forces 2-sample calm growth (!severe_underfill).
+                        sp.set_cache_bytes(3000 * kMiB);
+                        sp.mock_metal_used = dense_pp + 3000 * kMiB;
+                        sp.host = 8 * kGiB;
+                        sp.small_host = 8 * kGiB;
+                        sp.set_swap_baseline(3500 * kMiB, 3500 * kMiB, 100 * kMiB);
+                        sp.mock_vm_stats = {2000 * kMiB, 1000 * kMiB, 8 * kGiB, 3500 * kMiB, true, 1, 100 * kMiB};
+
+                        require(!sp.mind_at(100000, true) && sp.resizes == 0 && sp.growth_samples() == 1 &&
+                                    sp.last_growth_sample_ms() == 100000,
+                                "6f.7: 1st calm sample did not arm growth_samples=1");
+                        require(!sp.mind_at(100200, true) && sp.resizes == 0 && sp.growth_samples() == 1,
+                                "6f.7: growth occurred only 200 ms after 1st sample");
+                        require(!sp.mind_at(104999, true) && sp.resizes == 0 && sp.growth_samples() == 1,
+                                "6f.7: growth occurred 4,999 ms (< 5,000 ms) after 1st sample");
+                        require(sp.mind_at(105000, true) && sp.resizes == 1 &&
+                                    sp.resized_to == 3000 * kMiB + strata::poly::kMetalMaxGrowStepBytes &&
+                                    sp.growth_samples() == 0 && sp.last_growth_sample_ms() == UINT64_MAX,
+                                "6f.7: call at +5,000 ms did not grow cleanly in damped 1 GiB step and reset growth sample state");
+                    }
+
+                    // (8) Full 16 GiB ping-pong replay (both NORMAL(1) and WARN(2)): 7.3 GiB swap, swapout jumps
+                    //     +40 MiB, 40 mid-gen mind_at(t, false) calls spaced 100 ms apart -> 0 mid-gen resizes;
+                    //     request-boundary mind_at(..., true) shrinks once, rebuild adds +64 MiB swapouts ->
+                    //     post-resize baseline absorbs it -> 40 more mid-gen calls + request-boundary call within
+                    //     30 s -> 0 additional resizes (1 total instead of 15!).
+                    for (const uint32_t lvl : {1u, 2u}) {
+                        MemoryEngine pp;
+                        pp.total_ram = total16;
+                        pp.policy_fixture();
+                        pp.set_cache_bytes(calm_cap_cache);
+                        pp.mock_metal_used = dense_pp + calm_cap_cache;
+                        pp.host = 8 * kGiB;
+                        pp.small_host = 8 * kGiB;
+                        pp.set_swap_baseline(swap_7_3g, swap_7_3g, 500 * kMiB);
+                        pp.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, swap_7_3g, true, lvl, 640 * kMiB};
+                        pp.on_resize = [&](size_t new_lim) {
+                            pp.mock_metal_used = dense_pp + new_lim;
+                            pp.mock_vm_stats.swapout_bytes += 64 * kMiB;
+                            pp.mock_now_ms += 1500; // 1.5 s SSD rebuild
+                        };
+
+                        int64_t t = 500000;
+                        for (int step = 0; step < 40; ++step, t += 100) {
+                            require(!pp.mind_card_at(t, /*allow_grow=*/false),
+                                    "6f.8: mid-gen token poll unexpectedly resized during 16 GiB replay");
+                        }
+                        require(pp.resizes == 0 && pp.swapout_prev() == 500 * kMiB,
+                                "6f.8: expected 0 mid-gen resizes and preserved swapout baseline across 40 tokens");
+
+                        // Request boundary sees +140 MiB severe swapout thrash -> shrinks once; rebuild adds +64 MiB -> absorbed.
+                        require(pp.mind_card_at(t, /*allow_grow=*/true) && pp.resizes == 1 &&
+                                    pp.resized_to == trim_cap_cache,
+                                "6f.8: request-boundary did not shrink once on +140 MiB swapout thrash");
+                        require(pp.swapout_prev() == (640 + 64) * kMiB,
+                                "6f.8: post-shrink rebuild swapouts were not absorbed into baseline");
+
+                        // Advance past rebuild into next request: 40 more mid-gen calls + request-boundary within 30s.
+                        t = pp.mock_now_ms + 100;
+                        for (int step = 0; step < 40; ++step, t += 100) {
+                            require(!pp.mind_card_at(t, /*allow_grow=*/false),
+                                    "6f.8: second request mid-gen poll unexpectedly resized");
+                        }
+                        require(!pp.mind_card_at(t + 100, /*allow_grow=*/true) && pp.resizes == 1,
+                                "6f.8: request boundary within 30s cooldown unexpectedly ping-ponged (expected 1 total resize)");
+                    }
+
+                    // (9) metal_cover() secondary hardening: shrinking for a small KV growth (transient_freed < 512 MiB)
+                    //     cuts at least kMetalShrinkHysteresis (512 MiB) when cache > 512 MiB, does NOT immediately
+                    //     issue a 2nd refill resize, refreshes VM baselines, and sets shrink cooldown.
+                    {
+                        MemoryEngine cov;
+                        cov.manual_clock = true;
+                        cov.mock_now_ms = 300000;
+                        cov.attach_mock_exp(1024 * kMiB);
+                        cov.set_swap_baseline(3 * kGiB, 3 * kGiB, 100 * kMiB);
+                        cov.mock_vm_stats = {2 * kGiB, 1 * kGiB, 8 * kGiB, 3 * kGiB, true, 1, 100 * kMiB};
+                        // Initial KV: 4096*8 + 2048*4 = 40 KiB; sequential grow to 8192 rows needs peak = 64 KiB
+                        // (transient_freed = 24 KiB < 512 MiB). Set headroom = 16 KiB (< 64 KiB peak -> peak - room = 48 KiB,
+                        // well below 512 MiB min_cut).
+                        cov.host = 4 * kGiB + (size_t(16) << 10);
+                        cov.on_resize = [&](size_t new_lim) {
+                            const size_t freed = (1024 * kMiB > new_lim) ? (1024 * kMiB - new_lim) : 0;
+                            cov.host = 4 * kGiB + (size_t(16) << 10) + freed;
+                            cov.mock_vm_stats.swapout_bytes += 48 * kMiB;
+                            cov.mock_vm_stats.swap_used_bytes += 64 * kMiB;
+                        };
+                        cov.grow(4097);
+                        require(cov.covered() == 8192, "6f.9: metal_cover() did not grow KV rows");
+                        require(cov.resizes == 1 && cov.resized_to == 512 * kMiB,
+                                "6f.9: metal_cover() did not apply >= 512 MiB min_cut or spuriously issued immediate refill");
+                        require(cov.swapout_prev() == 148 * kMiB && cov.swap_prev() == 3 * kGiB + 64 * kMiB &&
+                                    cov.swap_low() == 3 * kGiB + 64 * kMiB,
+                                "6f.9: metal_cover() shrink did not refresh VM baselines");
+                        require(cov.last_shrink_ms() == 300000 && cov.growth_samples() == 0,
+                                "6f.9: metal_cover() shrink did not record shrink timestamp or reset growth_samples");
+                        // Immediately after metal_cover() shrink, request-boundary mind_at within 30s must honor cooldown.
+                        cov.host = 16 * kGiB;
+                        cov.mock_vm_stats = {2 * kGiB, 1 * kGiB, 16 * kGiB, 0, true, 1, 148 * kMiB};
+                        require(!cov.mind_at(310000, true) && cov.resizes == 1,
+                                "6f.9: metal_cover() shrink did not engage 30s post-shrink growth cooldown");
+
+                        // When cache <= 512 MiB (e.g. 400 MiB), min_cut is 0 so metal_cover() cuts only peak - room (48 KiB).
+                        MemoryEngine cov_small;
+                        cov_small.manual_clock = true;
+                        cov_small.mock_now_ms = 400000;
+                        cov_small.attach_mock_exp(400 * kMiB);
+                        cov_small.host = 4 * kGiB + (size_t(16) << 10);
+                        cov_small.on_resize = [&](size_t new_lim) {
+                            const size_t freed = (400 * kMiB > new_lim) ? (400 * kMiB - new_lim) : 0;
+                            cov_small.host = 4 * kGiB + (size_t(16) << 10) + freed;
+                        };
+                        cov_small.grow(4097);
+                        require(cov_small.resizes == 1 && cov_small.resized_to == (400 * kMiB - (size_t(48) << 10)),
+                                "6f.9: metal_cover() with cache <= 512 MiB should cut only peak - room without immediate refill");
+                    }
+                }
+            }
         }
         {
             // Metal partial-cache auto-window prediction and host-headroom clamping.
@@ -4083,6 +5033,968 @@ int main() {
             require(eng.test_predict_partial_cache(), "expert_cap_ < total should predict partial cache");
             eng.configure_auto_window_fixture(4, size_t(1) << 20, 4);
             require(!eng.test_predict_partial_cache(), "expert_cap_ == total should predict all-cached");
+        }
+        {
+            // Wave 1 unit tests:
+            // (A) metal_swap_low_bytes_ calm re-baselining (P0-3C): stabilized swap re-baselines after 2 calm
+            //     samples >= 5000 ms apart while active thrashing resets calm count and stays swap_growing.
+            constexpr uint64_t kMiB = uint64_t(1) << 20;
+            constexpr uint64_t kGiB = uint64_t(1) << 30;
+            const uint64_t total16 = 16 * kGiB;
+            const size_t cap16 = size_t((total16 / 100) * 48 + ((total16 % 100) * 48) / 100);
+            const size_t dense_pp = 2000 * kMiB;
+            const size_t calm_cap_cache = (cap16 - 1024 * kMiB) - dense_pp;
+            const size_t trim_cap_cache = (cap16 - 2048 * kMiB) - dense_pp;
+
+            MemoryEngine cs;
+            cs.total_ram = total16;
+            cs.policy_fixture();
+            cs.set_cache_bytes(trim_cap_cache);
+            cs.mock_metal_used = dense_pp + trim_cap_cache;
+            cs.host = 8 * kGiB;
+            cs.small_host = 8 * kGiB;
+            // Swap rose from 6.9 GiB -> 8.0 GiB (> 128 MiB above low_bytes) and now holds flat at 8.0 GiB.
+            const uint64_t sw_low0 = 6900 * kMiB;
+            const uint64_t sw_flat = 8000 * kMiB;
+            cs.set_swap_baseline(sw_flat, sw_low0, 200 * kMiB);
+            cs.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, sw_flat, true, 2, 200 * kMiB};
+
+            // 1st calm sample: calm_samples -> 1, low_bytes not yet re-baselined -> still blocks growth.
+            require(!cs.mind_at(100000, true) && cs.calm_swap_samples() == 1 && cs.swap_low() == sw_low0 && cs.resizes == 0,
+                    "Wave1 P0-3C: 1st calm sample must not re-baseline swap_low yet");
+            // Too soon (+3000 ms < 5000 ms): calm_samples stays 1.
+            require(!cs.mind_at(103000, true) && cs.calm_swap_samples() == 1 && cs.swap_low() == sw_low0 && cs.resizes == 0,
+                    "Wave1 P0-3C: calm sample < 5000 ms apart must not increment calm_swap_samples");
+            // Active swapout thrash (+40 MiB > 32 MiB): resets calm count and keeps swap_low untouched!
+            cs.mock_vm_stats.swapout_bytes = 240 * kMiB;
+            require(!cs.mind_at(106000, true) && cs.calm_swap_samples() == 0 && cs.swap_low() == sw_low0 && cs.resizes == 0,
+                    "Wave1 P0-3C: active swapout thrash must reset calm_swap_samples and preserve swap_low");
+            // Now stabilize flat again: 1st calm sample at t=110000, 2nd calm sample at t=115000 (+5000 ms) -> re-baselines
+            // AND resets calm_swap_samples_ back to 0!
+            require(!cs.mind_at(110000, true) && cs.calm_swap_samples() == 1 && cs.swap_low() == sw_low0,
+                    "Wave1 P0-3C: 1st post-thrash calm sample should set calm_swap_samples=1");
+            require(!cs.mind_at(115000, true) && cs.calm_swap_samples() == 0 && cs.swap_low() == sw_flat &&
+                        cs.growth_samples() == 1,
+                    "Wave1 P0-3C: 2nd calm sample (+5000 ms) must re-baseline swap_low, reset calm_swap_samples, and arm regrowth");
+            // Following calm sample (+5000 ms) completes growth with 512 MiB safety headroom (calm_swap_samples stays 0 while low == swap_used)!
+            require(cs.mind_at(120000, true) && cs.calm_swap_samples() == 0 && cs.resizes == 1 &&
+                        cs.resized_to == calm_cap_cache - strata::poly::kMetalGrowHeadroomBytes,
+                    "Wave1 P0-3C: cache did not regrow with 512 MiB headroom after stabilized swap re-baselined");
+            // Subsequent +200 MiB spike while already at trim_cap_cache (no resize -> no refresh_vm_baseline) must
+            // keep calm_swap_samples==0 and require 2 fresh calm samples >= 5000 ms apart before re-baselining again.
+            cs.set_cache_bytes(trim_cap_cache);
+            cs.mock_metal_used = dense_pp + trim_cap_cache;
+            const uint64_t sw_flat2 = sw_flat + 200 * kMiB;
+            cs.mock_vm_stats.swap_used_bytes = sw_flat2;
+            require(!cs.mind_at(126000, true) && cs.calm_swap_samples() == 0 && cs.swap_low() == sw_flat &&
+                        cs.growth_samples() == 0,
+                    "Wave1 P0-3C: post-rebaseline +200 MiB spike must block growth and keep calm_swap_samples==0");
+            require(!cs.mind_at(132000, true) && cs.calm_swap_samples() == 1 && cs.swap_low() == sw_flat,
+                    "Wave1 P0-3C: 1st flat sample after 2nd spike must NOT re-baseline immediately");
+            require(!cs.mind_at(138000, true) && cs.calm_swap_samples() == 0 && cs.swap_low() == sw_flat2,
+                    "Wave1 P0-3C: 2nd flat sample (+6000 ms) after 2nd spike must re-baseline and reset calm_swap_samples");
+
+            // Steady +15 MiB/poll creep across 10 polls (+150 MiB > 128 MiB kMetalSwapCreepBytes) must NEVER count
+            // as calm, must keep swap_low pinned to creep_start, and must trigger metal_swap_is_growing() == true!
+            const size_t floor16 = size_t((total16 / 100) * 30 + ((total16 % 100) * 30) / 100);
+            const size_t floor_cache = floor16 - dense_pp;
+            MemoryEngine creep;
+            creep.total_ram = total16;
+            creep.policy_fixture();
+            creep.set_cache_bytes(floor_cache);
+            creep.mock_metal_used = dense_pp + floor_cache;
+            creep.host = size_t(1536) << 20;  // free == host_reserve -> target == held (no resize during creep polls)
+            creep.small_host = creep.host;
+            const uint64_t creep_start = 7000 * kMiB;
+            creep.set_swap_baseline(creep_start, creep_start, 200 * kMiB);
+            creep.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, creep_start, true, 2, 200 * kMiB};
+            for (int k = 1; k <= 10; ++k) {
+                const uint64_t prev_sw = creep_start + uint64_t(k - 1) * (15 * kMiB);
+                creep.mock_vm_stats.swap_used_bytes = creep_start + uint64_t(k) * (15 * kMiB);
+                (void) creep.mind_at(200000 + int64_t(k) * 6000, true);
+                require(creep.calm_swap_samples() == 0 && creep.swap_low() == creep_start,
+                        "Wave1 P0-3C: steady +15 MiB/poll creep must never count as calm or re-baseline swap_low");
+                const bool growing = MemoryEngine::eval_swap_is_growing(creep.mock_vm_stats, prev_sw,
+                                                                        creep.swap_low(), 200 * kMiB);
+                require(growing == (k >= 9),
+                        "Wave1 P0-3C: +15 MiB/poll creep must flip metal_swap_is_growing() to true once > 128 MiB");
+            }
+            // Even with abundant host headroom, poll 11 (+165 MiB) must still block regrowth.
+            creep.host = 8 * kGiB;
+            creep.small_host = 8 * kGiB;
+            creep.mock_vm_stats.swap_used_bytes = creep_start + 11 * (15 * kMiB);
+            require(!creep.mind_at(266000, true) && creep.growth_samples() == 0 && creep.resizes == 0 &&
+                        creep.calm_swap_samples() == 0 && creep.swap_low() == creep_start,
+                    "Wave1 P0-3C: steady creep > 128 MiB must block cache regrowth");
+
+            // (B) P0-3D: fill_expert_cache() with metal_cache_limit_ != SIZE_MAX must NOT double-subtract kMetalRefillCushion.
+            MemoryEngine rc(true);
+            rc.total_ram = 64 * kGiB;
+            rc.host = 32 * kGiB;
+            const size_t mat_b = size_t(4) << 20;  // 12 MiB per expert (3 matrices)
+            rc.small_cache_fill_fixture(/*n_exp=*/64, mat_b, 0, 4, true, 0);  // 64 * 12 MiB = 768 MiB total
+            // Set explicit target limit = 600 MiB (> 512 MiB threshold where old code subtracted 256 MiB cushion!).
+            // Without double-subtraction, 600 MiB fits 49 experts (~588 MiB); with the old 256 MiB subtraction
+            // it would only fit ~28 experts (~336 MiB).
+            rc.refill_with_limit(size_t(600) << 20);
+            require(rc.cached_experts() >= 45 && rc.cached_experts() <= 50,
+                    "Wave1 P0-3D: explicit metal_cache_limit_ double-subtracted kMetalRefillCushion");
+
+            // (C) P1-5A: rekeep() preserves root denial reason in rekeep_backoff_reason_.
+            MemoryEngine rr;
+            rr.total_ram = total16;
+            rr.setup_bounded_reseed_pool(1280 * kMiB, 4, size_t(1) << 20);
+            rr.set_swap_baseline(sw_flat, sw_flat, 100 * kMiB);
+            rr.host = 850 * kMiB;
+            rr.small_host = 4000 * kMiB;
+            rr.mock_vm_stats = {2600 * kMiB, 1900 * kMiB, 5 * kGiB, sw_flat, true, 2, 140 * kMiB};
+            rr.call_rekeep();
+            require(rr.rekeep_backed_off_flag() && rr.rekeep_backoff_reason() != nullptr &&
+                        std::strcmp(rr.rekeep_backoff_reason(), "swap-growing") == 0,
+                    "Wave1 P1-5A: rekeep() did not preserve swap-growing backoff reason");
+
+            // (D) P0-1: defensive bell_on() guard when !can_record(n) and direct-bell cannot run.
+            struct EnvSave {
+                std::string k, v;
+                bool had = false;
+                explicit EnvSave(const char* name) : k(name) {
+                    if (const char* cur = std::getenv(name)) { had = true; v = cur; }
+                }
+                ~EnvSave() {
+                    if (had) setenv(k.c_str(), v.c_str(), 1);
+                    else unsetenv(k.c_str());
+                }
+            };
+            EnvSave g_b("STRATA_METAL_BELL"), g_f("STRATA_METAL_BELL_FORCE"), g_d("STRATA_METAL_BELL_DIRECT");
+            unsetenv("STRATA_METAL_BELL");
+            unsetenv("STRATA_METAL_BELL_FORCE");
+            unsetenv("STRATA_METAL_BELL_DIRECT");
+            MemoryEngine bg;
+            bg.bell_fixture();
+            bg.set_workers_count(7);
+            bg.set_defer_rank(0);
+            bg.allow_record = false;
+            bg.allow_direct = false;
+            bg.set_in_step(false);
+            require(!bg.test_bell_on(1),
+                    "Wave1 P0-1: !can_record && !can_direct_bell with defer_rank>=0 and <12 workers must disable bell_on");
+            bg.set_in_step(true);
+            require(!bg.test_bell_on(2),
+                    "Wave1 P0-1: !can_record && !can_direct_bell in step() must disable bell_on");
+            bg.allow_direct = true;
+            require(bg.test_bell_on(2),
+                    "Wave1 P0-1: !can_record && can_direct_bell with default direct-bell enabled must allow bell_on");
+            bg.set_in_step(false);
+            require(bg.test_bell_on(1),
+                    "Wave1 P0-1: !can_record && can_direct_bell in run() with default direct-bell enabled must allow bell_on");
+            setenv("STRATA_METAL_BELL_DIRECT", "0", 1);
+            require(!bg.test_bell_on(1),
+                    "Wave1 P0-1: STRATA_METAL_BELL_DIRECT=0 with !can_record and defer_rank>=0 must disable bell_on");
+            bg.set_in_step(true);
+            require(!bg.test_bell_on(2),
+                    "Wave1 P0-1: STRATA_METAL_BELL_DIRECT=0 with !can_record in step() must disable bell_on");
+            setenv("STRATA_METAL_BELL_FORCE", "1", 1);
+            require(bg.test_bell_on(2),
+                    "Wave1 P0-1: STRATA_METAL_BELL_FORCE=1 must override defensive bell_on guard");
+        }
+        {
+            // Metal serve warmup OOM/exception recovery and WarmupGuard XGrammar flag cleanup.
+            struct EnvSave {
+                std::string k, v;
+                bool had = false;
+                explicit EnvSave(const char* name) : k(name) {
+                    if (const char* cur = std::getenv(name)) { had = true; v = cur; }
+                }
+                ~EnvSave() {
+                    if (had) setenv(k.c_str(), v.c_str(), 1);
+                    else unsetenv(k.c_str());
+                }
+            };
+            struct TopoAutotuneGuard {
+                ~TopoAutotuneGuard() {
+                    strata::poly::metal_detail::set_hw_topo_override_for_test(nullptr);
+                    strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
+                }
+            } topo_guard;
+
+            EnvSave g_warmup("STRATA_METAL_SERVE_WARMUP");
+            unsetenv("STRATA_METAL_SERVE_WARMUP");
+            strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
+
+            // Subcase 1: real metal_cover(1) throws KvFull under tight balanced memory while freeze_experts_ == true.
+            {
+                MemoryEngine we(true, false);
+                we.warmup_kv_oom_fixture();
+                we.warmup_serve_graphs(); // must NOT throw
+                require(we.resizes == 0,
+                        "warmup_serve_graphs: expected frozen-experts KvFull path without expert cache resize");
+                require(!we.test_freeze_experts(), "warmup_serve_graphs: freeze_experts_ not restored on KvFull");
+                require(we.test_recorded(), "warmup_serve_graphs: recorded_ not restored on KvFull");
+                require(!we.test_picks() && !we.test_picks_has_logits() &&
+                            !we.test_eval_picks() && !we.test_eval_picks_keep_logits(),
+                        "warmup_serve_graphs: picks/eval_picks flags not cleared on KvFull");
+                require(we.stats().tokens == 77, "warmup_serve_graphs: stats_ not restored on KvFull");
+                require(we.test_use() == (std::vector<int64_t>{3, 5}),
+                        "warmup_serve_graphs: use_ not restored on KvFull");
+                require(we.test_recent() == (std::vector<float>{1.25f, 2.5f}),
+                        "warmup_serve_graphs: recent_ not restored on KvFull");
+                require(we.pos() == 0, "warmup_serve_graphs: pos_ not reset to 0 on KvFull");
+            }
+
+            // Subcase 2: d_picks_ active with eval_picks(true) -> call 1 sets picks_has_logits_, call 2 throws
+            // while eval_picks_keep_logits_ is re-armed; WarmupGuard must clear all four picks flags and restore state.
+            {
+                MemoryEngine we2(true, false);
+                we2.warmup_picks_throw_fixture();
+                we2.eval_picks(/*keep_logits=*/true);
+                int head_calls = 0;
+                bool saw_picks_with_logits = false;
+                we2.on_layer_head = [&](int) {
+                    ++head_calls;
+                    if (head_calls == 2) {
+                        saw_picks_with_logits = we2.test_picks() && we2.test_picks_has_logits();
+                        we2.eval_picks(/*keep_logits=*/true);
+                        throw strata::poly::KvFull("injected warmup picks OOM");
+                    }
+                };
+                we2.warmup_serve_graphs(); // must NOT throw
+                require(head_calls == 2 && saw_picks_with_logits,
+                        "warmup_serve_graphs: expected second d_picks_ eval after picks_has_logits_ was set");
+                require(!we2.test_picks() && !we2.test_picks_has_logits() &&
+                            !we2.test_eval_picks() && !we2.test_eval_picks_keep_logits(),
+                        "warmup_serve_graphs: picks_has_logits_/eval_picks_keep_logits_ leaked after throw");
+                require(!we2.test_freeze_experts() && we2.test_recorded(),
+                        "warmup_serve_graphs: freeze_experts_/recorded_ not restored after d_picks_ throw");
+                require(we2.stats().tokens == 99 &&
+                            we2.test_use() == (std::vector<int64_t>{11, 13}) &&
+                            we2.test_recent() == (std::vector<float>{0.5f, 3.5f}) &&
+                            we2.pos() == 0,
+                        "warmup_serve_graphs: stats_/use_/recent_/pos_ not restored after d_picks_ throw");
+            }
+
+            // Engine::resolve_metal_prompt_batch() policy matrix.
+            {
+                using strata::poly::Engine;
+                using strata::poly::Options;
+                using strata::poly::metal_detail::MetalHwTopo;
+                constexpr uint64_t kGiB = uint64_t(1) << 30;
+
+                MetalHwTopo a10_64{};
+                a10_64.is_apple10 = true;
+                a10_64.gpu_cores = 40;
+                a10_64.host_ram_bytes = 64 * kGiB;
+                strata::poly::metal_detail::set_hw_topo_override_for_test(&a10_64);
+                strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
+
+                Options opt{};
+                opt.metal_optimize = true;
+                opt.dump = false;
+                opt.prompt_batch = 1024;
+                opt.prompt_batch_explicit = false;
+                opt.max_context = 8192;
+
+                require(Engine::resolve_metal_prompt_batch(opt, SIZE_MAX) == 4096,
+                        "resolve_metal_prompt_batch: Apple10 >=64 GiB with autotune=1 must promote 1024 -> 4096");
+
+                Options opt_explicit = opt;
+                opt_explicit.prompt_batch_explicit = true;
+                require(Engine::resolve_metal_prompt_batch(opt_explicit, SIZE_MAX) == 1024,
+                        "resolve_metal_prompt_batch: explicit --prompt-batch 1024 must stay 1024");
+
+                strata::poly::metal_detail::set_metal_autotune_override_for_test(0);
+                require(Engine::resolve_metal_prompt_batch(opt, SIZE_MAX) == 1024,
+                        "resolve_metal_prompt_batch: autotune=0 must keep 1024");
+                strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
+
+                require(Engine::resolve_metal_prompt_batch(opt, size_t(16) * kGiB) == 1024,
+                        "resolve_metal_prompt_batch: non-SIZE_MAX small_ram_cap must keep 1024");
+
+                Options opt_short = opt;
+                opt_short.max_context = 2048;
+                require(Engine::resolve_metal_prompt_batch(opt_short, SIZE_MAX) == 1024,
+                        "resolve_metal_prompt_batch: max_context < 4096 must keep 1024");
+
+                Options opt_no_opt = opt;
+                opt_no_opt.metal_optimize = false;
+                require(Engine::resolve_metal_prompt_batch(opt_no_opt, SIZE_MAX) == 1024,
+                        "resolve_metal_prompt_batch: !metal_optimize must keep 1024");
+
+                MetalHwTopo a10_48 = a10_64;
+                a10_48.host_ram_bytes = 48 * kGiB;
+                strata::poly::metal_detail::set_hw_topo_override_for_test(&a10_48);
+                require(Engine::resolve_metal_prompt_batch(opt, SIZE_MAX) == 1024,
+                        "resolve_metal_prompt_batch: Apple10 48 GiB must keep 1024");
+
+                MetalHwTopo a9_128 = a10_64;
+                a9_128.is_apple10 = false;
+                a9_128.host_ram_bytes = 128 * kGiB;
+                strata::poly::metal_detail::set_hw_topo_override_for_test(&a9_128);
+                require(Engine::resolve_metal_prompt_batch(opt, SIZE_MAX) == 1024,
+                        "resolve_metal_prompt_batch: Apple9 128 GiB must keep 1024");
+
+                // Dynamic hw_topo tracking: Engine::metal_gpu_embed_enabled() must not latch is_apple10.
+                const char* gpu_embed_env = std::getenv("STRATA_METAL_GPU_EMBED");
+                if (!gpu_embed_env || !*gpu_embed_env) {
+                    strata::poly::metal_detail::set_hw_topo_override_for_test(&a10_64);
+                    require(MemoryEngine::test_metal_gpu_embed_enabled(),
+                            "metal_gpu_embed_enabled: expected true under Apple10 hw_topo override");
+                    strata::poly::metal_detail::set_hw_topo_override_for_test(&a9_128);
+                    require(!MemoryEngine::test_metal_gpu_embed_enabled(),
+                            "metal_gpu_embed_enabled: expected false under Apple9 hw_topo override");
+                }
+            }
+        }
+        {
+            // PR 3: Metal Segmented Slab Arena (O(Delta) incremental shrink/grow, free-slot recycling, preemptible
+            // idle grow, and multi-slab Mmq::mul_at(nullptr, d_ptrs, ...) parity under scoped_residency(true)).
+            struct EnvSave {
+                std::string k, v;
+                bool had = false;
+                explicit EnvSave(const char* name) : k(name) {
+                    if (const char* cur = std::getenv(name)) { had = true; v = cur; }
+                }
+                ~EnvSave() {
+                    if (had) setenv(k.c_str(), v.c_str(), 1);
+                    else unsetenv(k.c_str());
+                }
+            };
+            EnvSave slab_env("STRATA_METAL_SLAB_MIB");
+            setenv("STRATA_METAL_SLAB_MIB", "16", 1);
+
+            constexpr size_t kMiB = size_t(1) << 20;
+            constexpr size_t kGiB = size_t(1) << 30;
+            // 24 experts x (3 * 1 MiB = 3 MiB/expert) = ~72 MiB -> 5 slabs at 16 MiB slab size.
+            constexpr int kNExp = 24;
+            constexpr size_t kMatB = 1 * kMiB;
+
+            // 1. Multi-slab initial fill: >= 3 slabs allocated and runtime allocated_bytes tracks them accurately.
+            const size_t alloc_before = g::metal::testing::allocated_bytes();
+            MemoryEngine se(true);
+            se.total_ram = 64 * kGiB;
+            se.host = 32 * kGiB;
+            const size_t alloc_pre_fill = g::metal::testing::allocated_bytes();
+            se.slab_pattern_fixture(kNExp, kMatB);
+            const size_t alloc_post_fill = g::metal::testing::allocated_bytes();
+            require(se.slab_count() >= 4, "slab arena fill did not create >= 4 slabs at 16 MiB slab size");
+            require(se.cached_experts() == kNExp, "slab arena fill did not cache all 24 experts");
+            require(alloc_post_fill - alloc_pre_fill == se.cache_bytes(),
+                    "Metal allocated_bytes delta after slab fill did not match total slab capacity");
+            for (int e = 0; e < kNExp; ++e) {
+                require(se.verify_expert_bytes(e), "slab arena fill corrupted expert bytes");
+            }
+
+            // Record initial slab bases and find experts residing in tail slabs vs kept slabs.
+            const size_t init_slabs = se.slab_count();
+            const size_t keep_n = init_slabs - 2;
+            std::vector<uint8_t*> kept_bases;
+            size_t target_keep_bytes = 0;
+            for (size_t i = 0; i < keep_n; ++i) {
+                kept_bases.push_back(se.slabs()[i].base);
+                target_keep_bytes += se.slabs()[i].capacity;
+            }
+            size_t retired_expected_bytes = 0;
+            for (size_t i = keep_n; i < init_slabs; ++i) retired_expected_bytes += se.slabs()[i].capacity;
+
+            // Identify tail-slab experts and give them HIGH usage scores so they MUST be relocated into kept slabs,
+            // while giving kept-slab experts LOW usage scores so coldest kept experts get evicted.
+            std::vector<int> tail_experts, kept_experts;
+            for (int e = 0; e < kNExp; ++e) {
+                const uint8_t* p = se.slot_ptr(e);
+                bool in_kept = false;
+                for (size_t i = 0; i < keep_n; ++i) {
+                    const uintptr_t lo = (uintptr_t) se.slabs()[i].base;
+                    if ((uintptr_t) p >= lo && (uintptr_t) p < lo + se.slabs()[i].capacity) {
+                        in_kept = true;
+                        break;
+                    }
+                }
+                if (in_kept) {
+                    kept_experts.push_back(e);
+                    se.set_expert_use(e, 1 + e); // low scores
+                } else {
+                    tail_experts.push_back(e);
+                    se.set_expert_use(e, 10000 + e); // hottest scores
+                }
+            }
+            require(!tail_experts.empty() && !kept_experts.empty(), "expected experts in both kept and tail slabs");
+
+            // 2. Incremental shrink: drops ONLY retired tail slabs, keeps kept slab base pointers identical,
+            //    relocates hottest tail experts byte-for-byte intact, and drops allocated_bytes by retired bytes.
+            const size_t freed = se.test_shrink_slabs(target_keep_bytes);
+            require(freed == retired_expected_bytes, "incremental shrink did not free exact retired slab bytes");
+            require(se.slab_count() == keep_n, "incremental shrink did not retain exact kept slab count");
+            require(se.cache_bytes() == target_keep_bytes, "incremental shrink cache_bytes mismatch");
+            require(g::metal::testing::allocated_bytes() == alloc_post_fill - retired_expected_bytes,
+                    "Metal allocated_bytes did not drop synchronously by retired slab bytes");
+            for (size_t i = 0; i < keep_n; ++i) {
+                require(se.slabs()[i].base == kept_bases[i],
+                        "incremental shrink reallocated or moved a kept slab base pointer");
+            }
+            // All hottest tail experts (up to kept_experts.size()) must now live in kept slabs with identical bytes!
+            const size_t must_survive = std::min(tail_experts.size(), kept_experts.size());
+            int survived_tail = 0;
+            for (int e : tail_experts) {
+                if (se.slot_ptr(e) != nullptr) {
+                    require(se.verify_expert_bytes(e),
+                            "hot tail expert relocated during shrink did not match original bytes");
+                    ++survived_tail;
+                }
+            }
+            require((size_t) survived_tail == must_survive,
+                    "incremental shrink did not relocate all hottest tail experts into kept slabs");
+            for (int e = 0; e < kNExp; ++e) {
+                if (se.slot_ptr(e)) require(se.verify_expert_bytes(e), "resident expert corrupted after shrink");
+            }
+
+            // 3. Incremental grow (including recycled free slot inside existing slab + new slab allocation):
+            //    existing slab base pointers stay untouched and newly loaded experts match byte-for-byte.
+            int recycled_e = -1;
+            for (int e = 0; e < kNExp; ++e) {
+                if (se.slot_ptr(e)) { recycled_e = e; break; }
+            }
+            require(recycled_e >= 0, "expected at least one resident expert to recycle");
+            se.test_recycle_slot(recycled_e);
+            const size_t slabs_before_grow = se.slab_count();
+            const int cached_before_grow = se.cached_experts();
+            const int added_all = se.test_grow_slabs(se.cache_bytes() + retired_expected_bytes + 4 * kMiB);
+            require(added_all > 0 && se.cached_experts() == kNExp,
+                    "incremental grow did not restore all evicted experts (including recycled slot)");
+            require(se.slab_count() > slabs_before_grow, "incremental grow did not append new slab(s)");
+            for (size_t i = 0; i < keep_n; ++i) {
+                require(se.slabs()[i].base == kept_bases[i],
+                        "incremental grow disturbed existing kept slab base pointers");
+            }
+            for (int e = 0; e < kNExp; ++e) {
+                require(se.verify_expert_bytes(e), "expert bytes corrupted after incremental grow");
+            }
+            (void) cached_before_grow;
+
+            // 4. Preemptible idle grow: shrink down to 1 slab, then grow with should_yield returning true after 1 slab;
+            //    verify it loads strictly 1 slab and preserves partial progress cleanly.
+            const size_t one_slab_bytes = se.slabs()[0].capacity;
+            se.test_shrink_slabs(one_slab_bytes);
+            require(se.slab_count() == 1, "expected shrink to 1 slab before preemptible grow test");
+            const int cached_at_1 = se.cached_experts();
+            int yield_checks = 0;
+            const int added_preempt = se.test_grow_slabs(se.cache_bytes() + 128 * kMiB, /*max_slabs=*/0, [&]() {
+                return (++yield_checks) >= 2; // allow slab 1, yield before slab 2
+            });
+            require(added_preempt > 0 && se.slab_count() == 2 && se.cached_experts() == cached_at_1 + added_preempt,
+                    "preemptible idle grow did not stop cleanly after 1 slab");
+            require(se.slabs()[0].base == kept_bases[0], "preemptible grow disturbed slab 0 base");
+            for (int e = 0; e < kNExp; ++e) {
+                if (se.slot_ptr(e)) require(se.verify_expert_bytes(e), "partial progress corrupted after yield");
+            }
+
+            // 4b. Verify mind_vram_idle(should_yield, max_slabs=1) respects should_yield()==true immediately
+            //     and loads at most 1 slab on confirmed calm samples.
+            se.manual_clock = true;
+            se.mock_now_ms = 500000;
+            se.mock_vm_stats = {2 * kGiB, 1 * kGiB, 40 * kGiB, 0, true, 1, 0};
+            require(!se.mind_vram_idle([] { return true; }, 1) && se.slab_count() == 2,
+                    "mind_vram_idle acted even though should_yield returned true");
+            require(se.mind_vram_idle([] { return false; }, 1) && se.slab_count() == 3,
+                    "mind_vram_idle did not grow by 1 slab on >24 GiB healthy idle sample");
+            require(!se.mind_vram_idle([] { return false; }, 1) && se.slab_count() == 3,
+                    "mind_vram_idle did not rate-limit within 1000 ms");
+            (void) alloc_before;
+
+            // 5. Multi-slab Mmq::mul_at(nullptr, d_ptrs, ...) parity across 3 distinct MTLBuffer slabs with
+            //    scoped_residency(true) ON (both base d_ptrs and offset d_ptrs + 2).
+            g::metal::set_optimize(true);
+            g::metal::set_scoped_residency(true);
+            if (strata::poly::mm_rows_active(256)) {
+                constexpr int kNi = 256, kNo = 128, kExp = 6;
+                constexpr int kTypeQ8 = 8;
+                const size_t row_b = (kNi / 32) * 34; // 8 * 34 = 272 B
+                const size_t wb = size_t(kNo) * row_b;
+                const size_t wb_aligned = (wb + 15u) & ~size_t(15u);
+
+                // Generate deterministic valid Q8_0 weights for 6 experts.
+                std::vector<uint8_t> h_contig(size_t(kExp) * wb_aligned, 0);
+                for (int e = 0; e < kExp; ++e) {
+                    uint8_t* ew = h_contig.data() + size_t(e) * wb_aligned;
+                    for (int r = 0; r < kNo; ++r) {
+                        uint8_t* row = ew + size_t(r) * row_b;
+                        for (int b = 0; b < kNi / 32; ++b) {
+                            uint8_t* blk = row + size_t(b) * 34;
+                            // fp16 scale ~ 0.03125 * (1 + (e+b)%3): 0x2800 (1/32), 0x2C00 (1/16), 0x2E00 (3/32)
+                            const uint16_t scales[3] = {0x2800u, 0x2C00u, 0x2E00u};
+                            const uint16_t sc = scales[(e + r + b) % 3];
+                            std::memcpy(blk, &sc, 2);
+                            for (int k = 0; k < 32; ++k) {
+                                blk[2 + k] = (uint8_t) (int8_t) (((e * 19 + r * 7 + b * 11 + k * 5) % 25) - 12);
+                            }
+                        }
+                    }
+                }
+
+                // Allocate 3 distinct Metal slab buffers (2 experts per slab with non-zero offsets) + 4 MiB sentinel.
+                const size_t slab_off0 = 64, slab_off1 = slab_off0 + wb_aligned + 48;
+                const size_t slab_sz = slab_off1 + wb_aligned + 256;
+                uint8_t* slabs[3] = {};
+                for (int s = 0; s < 3; ++s) {
+                    slabs[s] = static_cast<uint8_t*>(se.test_dmalloc(slab_sz, "test mul_at slab"));
+                    std::memset(g::host_view(slabs[s]), 0xA5, slab_sz);
+                }
+                void* sentinel = se.test_dmalloc(4 * kMiB, "test scoped residency sentinel");
+                (void) sentinel;
+                uint8_t* d_contig = static_cast<uint8_t*>(se.test_dmalloc(h_contig.size() + 256, "test mul_at contig"));
+                std::memcpy(g::host_view(d_contig), h_contig.data(), h_contig.size());
+
+                // Scatter experts across all 3 slabs in non-trivial order: e=0..5 -> slab {2, 0, 1, 2, 1, 0}.
+                const int slab_of[kExp] = {2, 0, 1, 2, 1, 0};
+                const size_t off_of[kExp] = {slab_off0, slab_off0, slab_off0, slab_off1, slab_off1, slab_off1};
+                int64_t h_ptrs[kExp] = {};
+                for (int e = 0; e < kExp; ++e) {
+                    uint8_t* dst = slabs[slab_of[e]] + off_of[e];
+                    std::memcpy(g::host_view(dst), h_contig.data() + size_t(e) * wb_aligned, wb);
+                    h_ptrs[e] = (int64_t) (uintptr_t) dst;
+                }
+                int64_t* d_ptrs = static_cast<int64_t*>(se.test_dmalloc(size_t(kExp) * sizeof(int64_t), "test d_ptrs"));
+                std::memcpy(g::host_view(d_ptrs), h_ptrs, sizeof(h_ptrs));
+                const void* slab_bases[3] = {slabs[0], slabs[1], slabs[2]};
+                ck(g::metal::register_indirect(d_ptrs, slab_bases, 3));
+
+                // Prepare inputs and bounds (including an empty expert count=0).
+                const int32_t counts[kExp] = {5, 11, 0, 9, 17, 6};
+                int32_t bounds[kExp + 1] = {0};
+                int max_r = 0;
+                for (int e = 0; e < kExp; ++e) {
+                    bounds[e + 1] = bounds[e] + counts[e];
+                    max_r = std::max(max_r, counts[e]);
+                }
+                const int total_r = bounds[kExp];
+                float* d_x = static_cast<float*>(se.test_dmalloc(size_t(total_r) * kNi * sizeof(float), "test mul_at x"));
+                float* h_x = static_cast<float*>(g::host_view(d_x));
+                for (int i = 0; i < total_r * kNi; ++i) h_x[i] = std::sin(0.13f * float(i + 1)) * 0.5f;
+                void* d_qx = se.test_dmalloc(strata::poly::Mmq::q8_bytes(total_r, kNi), "test mul_at qx");
+                int32_t* d_bounds = static_cast<int32_t*>(se.test_dmalloc((kExp + 1) * sizeof(int32_t), "test bounds"));
+                std::memcpy(g::host_view(d_bounds), bounds, sizeof(bounds));
+                int32_t* d_ids = static_cast<int32_t*>(se.test_dmalloc(size_t(total_r) * sizeof(int32_t), "test ids"));
+                int32_t* h_ids = static_cast<int32_t*>(g::host_view(d_ids));
+                for (int r = 0; r < total_r; ++r) h_ids[r] = (r * 13 + 3) % total_r;
+                const size_t y_bytes = size_t(total_r) * kNo * sizeof(float);
+                float* d_y_ref = static_cast<float*>(se.test_dmalloc(y_bytes, "test y_ref"));
+                float* d_y_slab = static_cast<float*>(se.test_dmalloc(y_bytes, "test y_slab"));
+                std::memset(g::host_view(d_y_ref), 0, y_bytes);
+                std::memset(g::host_view(d_y_slab), 0, y_bytes);
+
+                strata::poly::Mmq mmq;
+                void* st = se.test_stream();
+                strata::poly::Mmq::quantize(d_x, nullptr, d_qx, kTypeQ8, kNi, kNi, total_r, st);
+                mmq.mul(d_contig, kTypeQ8, kNo, kNi, wb_aligned, kExp, d_qx, d_bounds, d_ids, total_r, max_r, d_y_ref,
+                        kNo, st, nullptr);
+                ck(g::stream_synchronize(static_cast<g::Stream>(st)));
+
+                // Dispatch multi-slab pointer-table mul_at across all 6 experts in 3 distinct MTLBuffers!
+                mmq.mul_at(nullptr, d_ptrs, kTypeQ8, kNo, kNi, kExp, d_qx, d_bounds, d_ids, total_r, max_r, d_y_slab,
+                           kNo, st, nullptr);
+                ck(g::stream_synchronize(static_cast<g::Stream>(st)));
+                require(std::memcmp(g::host_view(d_y_slab), g::host_view(d_y_ref), y_bytes) == 0,
+                        "multi-slab Mmq::mul_at(nullptr, d_ptrs) output did not match reference bit-for-bit");
+                require(g::metal::testing::last_residency_bytes() < g::metal::testing::allocated_bytes(),
+                        "multi-slab Mmq::mul_at fell back to global residency set instead of scoped indirect residency");
+
+                // Also verify non-zero pointer-table slice (d_ptrs + 2, 4 experts across slabs 1, 2, 1, 0)!
+                float* d_y_slice = static_cast<float*>(se.test_dmalloc(y_bytes, "test y_slice"));
+                std::memcpy(g::host_view(d_y_slice), g::host_view(d_y_ref), y_bytes);
+                // Zero only the rows belonging to experts 2..5 before slicing
+                float* hs = static_cast<float*>(g::host_view(d_y_slice));
+                for (int r = bounds[2]; r < bounds[kExp]; ++r) {
+                    std::memset(hs + size_t(h_ids[r]) * kNo, 0, size_t(kNo) * sizeof(float));
+                }
+                mmq.mul_at(nullptr, d_ptrs + 2, kTypeQ8, kNo, kNi, kExp - 2, d_qx, d_bounds + 2, d_ids, total_r, max_r,
+                           d_y_slice, kNo, st, nullptr);
+                ck(g::stream_synchronize(static_cast<g::Stream>(st)));
+                require(std::memcmp(g::host_view(d_y_slice), g::host_view(d_y_ref), y_bytes) == 0,
+                        "offset-sliced multi-slab Mmq::mul_at(nullptr, d_ptrs + 2) did not match reference bit-for-bit");
+                require(g::metal::testing::last_residency_bytes() < g::metal::testing::allocated_bytes(),
+                        "offset-sliced multi-slab Mmq::mul_at fell back to global residency set");
+            }
+
+            // 6. Exact slab packing / kTail accounting regression: 100 x 3 MiB experts @ 16 MiB slabs -> 20 slabs,
+            //    all 100 experts cached (no last-expert drop from naive (arena / slab_cfg) + 1 underestimate!).
+            {
+                struct ScopedEnv {
+                    const char* name;
+                    std::string prev;
+                    bool had = false;
+                    ScopedEnv(const char* n, const char* v) : name(n) {
+                        if (const char* p = std::getenv(n)) { prev = p; had = true; }
+                        setenv(n, v, 1);
+                    }
+                    ~ScopedEnv() {
+                        if (had) setenv(name, prev.c_str(), 1);
+                        else unsetenv(name);
+                    }
+                };
+                ScopedEnv slab16("STRATA_METAL_SLAB_MIB", "16");
+
+                MemoryEngine pk(/*use_real_resize=*/true);
+                pk.total_ram = 64 * kGiB;
+                pk.host = 32 * kGiB;
+                pk.small_host = 32 * kGiB;
+                // 100 experts * (3 * 1 MiB + 256 tail) = 300 MiB + 25,600 B; 5 experts/slab @ 16 MiB -> 20 slabs!
+                pk.slab_pattern_fixture(/*n_exp=*/100, /*mat_bytes=*/size_t(1) << 20);
+                require(pk.cached_experts() == 100 && pk.is_all_cached(),
+                        "exact slab packing: 100 x 3 MiB experts @ 16 MiB slabs must cache all 100 experts");
+                require(pk.slab_count() == 20,
+                        "exact slab packing: 100 x 3 MiB experts @ 16 MiB slabs must pack into exactly 20 slabs");
+                // Also verify tight metal_cache_limit_ == exact packed slab bytes still caches all 100 experts.
+                const size_t exact_slab_bytes = pk.cache_bytes();
+                pk.refill_with_limit(exact_slab_bytes);
+                require(pk.cached_experts() == 100 && pk.is_all_cached() && pk.slab_count() == 20,
+                        "exact slab packing: tight limit == exact packed bytes must still cache all 100 experts");
+
+                // 7. Small surplus (+100 MiB) under metal_compute_target_cache_bytes() / metal_resize_cache(SIZE_MAX)
+                //    with held > 512 MiB must NOT shrink due to kMetalRefillCushion (256 MiB)!
+                MemoryEngine cs(/*use_real_resize=*/true);
+                cs.total_ram = 64 * kGiB;
+                cs.host = 32 * kGiB;
+                cs.small_host = 32 * kGiB;
+                // 180 experts * 3 MiB ~ 540 MiB (> 512 MiB threshold where kMetalRefillCushion applies).
+                cs.slab_pattern_fixture(/*n_exp=*/180, /*mat_bytes=*/size_t(1) << 20);
+                require(cs.cached_experts() == 180 && cs.cache_bytes() > (size_t(512) << 20),
+                        "small-surplus fixture must exceed 512 MiB cushion threshold");
+                const size_t held_before = cs.cache_bytes();
+                const size_t slabs_before = cs.slab_count();
+                // host_avail = host_reserve (4 GiB) + 100 MiB -> raw host_target = held + 100 MiB (surplus < 256 MiB cushion).
+                cs.host = (size_t(4) << 30) + (size_t(100) << 20);
+                cs.small_host = cs.host;
+                const size_t computed = cs.test_compute_target(/*for_runtime_mind=*/false);
+                require(computed == held_before,
+                        "kMetalRefillCushion must not reduce a +100 MiB surplus below held");
+                cs.test_resize_cache(SIZE_MAX);
+                require(cs.cache_bytes() == held_before && cs.slab_count() == slabs_before &&
+                            cs.cached_experts() == 180,
+                        "metal_resize_cache(SIZE_MAX) shrunk cache despite +100 MiB surplus");
+            }
+
+            // 8. Request-boundary (allow_grow=false, mid_gen=false) vs mid-gen (allow_grow=false, mid_gen=true),
+            //    --max-vram-mib runtime enforcement, and sustained 1 s swapout-window thrash detection.
+            {
+                constexpr uint64_t total_24g = 24 * kGiB;
+                const size_t non_cache = 3000 * kMiB;
+
+                // 8a. Request-boundary (allow_grow=false, mid_gen=false): shrinks on non-emergency pressure,
+                //     updates VM swap baseline, is NOT 500 ms mid-gen throttled, and still blocks growth!
+                MemoryEngine rb;
+                rb.total_ram = total_24g;
+                rb.policy_fixture();
+                rb.set_cache_bytes(5500 * kMiB);
+                rb.mock_metal_used = non_cache + 5500 * kMiB;
+                rb.host = 2000 * kMiB;
+                rb.small_host = 2000 * kMiB; // 1072 MiB below 3072 MiB host_reserve -> shrink-host
+                rb.set_swap_baseline(1000 * kMiB, 1000 * kMiB, 50 * kMiB);
+                rb.mock_vm_stats = {5000 * kMiB, 3000 * kMiB, 2000 * kMiB, 1020 * kMiB, true, 2, 60 * kMiB};
+
+                // Mid-gen (mid_gen=true) defers non-emergency shrink-host and preserves baselines.
+                require(!rb.mind_at(100000, /*allow_grow=*/false, /*mid_gen=*/true) && rb.resizes == 0 &&
+                            rb.swap_prev() == 1000 * kMiB,
+                        "8a: mid-gen call must defer non-emergency shrink-host and preserve swap baseline");
+                // Request boundary 100 ms later (within 500 ms mid-gen window!) MUST shrink immediately!
+                require(rb.mind_at(100100, /*allow_grow=*/false, /*mid_gen=*/false) && rb.resizes == 1 &&
+                            rb.resized_to == (5500 - 1072) * kMiB,
+                        "8a: request-boundary (allow_grow=false, mid_gen=false) must execute non-emergency shrink");
+                // Request boundary with abundant headroom STILL blocks growth while advancing swap baseline.
+                rb.set_cache_bytes(2000 * kMiB);
+                rb.mock_metal_used = non_cache + 2000 * kMiB;
+                rb.host = 14 * kGiB;
+                rb.small_host = 14 * kGiB;
+                rb.mock_vm_stats = {3000 * kMiB, 1000 * kMiB, 14 * kGiB, 1050 * kMiB, true, 1, 70 * kMiB};
+                require(!rb.mind_at(200000, /*allow_grow=*/false, /*mid_gen=*/false) && rb.resizes == 1 &&
+                            rb.swap_prev() == 1050 * kMiB && rb.swapout_prev() == 70 * kMiB,
+                        "8a: request-boundary (allow_grow=false, mid_gen=false) must block growth and update VM baselines");
+
+                // 8b. --max-vram-mib enforced in metal_mind_memory() (clamps growth and enforces shrink).
+                MemoryEngine mv;
+                mv.total_ram = 36 * kGiB;
+                mv.policy_fixture();
+                mv.set_max_vram_mib(6000); // max_vram = 6000 MiB, non_cache = 3000 MiB -> max_cache = 3000 MiB
+                mv.set_cache_bytes(1500 * kMiB);
+                mv.mock_metal_used = non_cache + 1500 * kMiB;
+                mv.host = 20 * kGiB;
+                mv.small_host = 20 * kGiB;
+                mv.mock_vm_stats = {4 * kGiB, 2 * kGiB, 20 * kGiB, 0, true, 1, 0};
+                // safe_grow_target = 3000 - 512 = 2488 MiB (delta 988 MiB < 1024 MiB fast threshold -> 2 calm samples).
+                require(!mv.mind_at(100000, /*allow_grow=*/true, /*mid_gen=*/false) && mv.resizes == 0 &&
+                            mv.growth_samples() == 1,
+                        "8b: 1st sample under --max-vram-mib clamp should arm confirmation");
+                require(mv.mind_at(105000, /*allow_grow=*/true, /*mid_gen=*/false) && mv.resizes == 1 &&
+                            mv.resized_to == 3000 * kMiB - strata::poly::kMetalGrowHeadroomBytes,
+                        "8b: --max-vram-mib must clamp runtime growth target in metal_mind_memory()");
+                mv.set_cache_bytes(4000 * kMiB);
+                mv.mock_metal_used = non_cache + 4000 * kMiB;
+                require(mv.mind_at(200000, /*allow_grow=*/false, /*mid_gen=*/false) && mv.resizes == 2 &&
+                            mv.resized_to == 3000 * kMiB,
+                        "8b: --max-vram-mib must shrink excess cache in metal_mind_memory()");
+
+                // 8c. Sustained 1 s swapout thrashing (+64 MiB/poll x 5 = 320 MiB > 256 MiB window) escalates to -2 GiB trim!
+                MemoryEngine st;
+                const uint64_t total_16g = 16 * kGiB;
+                const size_t cap16 = size_t((total_16g / 100) * 48 + ((total_16g % 100) * 48) / 100);
+                const size_t dense_st = 2200 * kMiB;
+                const size_t mild_cap_cache = (cap16 - 1024 * kMiB) - dense_st; // held right at -1 GiB mild trim
+                const size_t severe_cap_cache = (cap16 - 2048 * kMiB) - dense_st;
+                st.total_ram = total_16g;
+                st.policy_fixture();
+                st.set_cache_bytes(mild_cap_cache);
+                st.mock_metal_used = dense_st + mild_cap_cache;
+                st.host = 8 * kGiB;
+                st.small_host = 8 * kGiB;
+                st.set_swap_baseline(8 * kGiB, 8 * kGiB, 100 * kMiB);
+                // First 4 polls (+64 MiB each -> +256 MiB == 2*128 MiB, not strictly >): stays at mild -1 GiB cap.
+                for (int k = 1; k <= 4; ++k) {
+                    st.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, 8 * kGiB, true, 2,
+                                        uint64_t(100 + 64 * k) * kMiB};
+                    require(!st.mind_at(100000 + uint64_t(k) * 1000, /*allow_grow=*/false, /*mid_gen=*/false) &&
+                                st.resizes == 0,
+                            "8c: <= 256 MiB cumulative swapout stays on mild -1 GiB cap");
+                }
+                // 5th poll (+320 MiB > 256 MiB sustained swapout window): escalates to severe -2 GiB cap and shrinks!
+                st.mock_vm_stats = {2500 * kMiB, 1500 * kMiB, 8 * kGiB, 8 * kGiB, true, 2,
+                                    uint64_t(100 + 64 * 5) * kMiB};
+                require(st.mind_at(105000, /*allow_grow=*/false, /*mid_gen=*/false) && st.resizes == 1 &&
+                            st.resized_to == severe_cap_cache,
+                        "8c: > 256 MiB sustained swapout window must escalate to severe -2 GiB trim");
+            }
+            {
+                // 9. Balanced Metal KV growth host_reclaim_hook_ & wired/pageable pending-free integration.
+                constexpr uint64_t kMiB = uint64_t(1) << 20;
+                constexpr uint64_t kGiB = uint64_t(1) << 30;
+                constexpr uint64_t total_16g = 16 * kGiB;
+                constexpr size_t kPeak8192 = size_t(64) << 10; // sequential max(8192*8, 4096*8 + 4096*4) = 64 KiB
+
+                // 9a. Ample headroom: hook must NEVER be invoked.
+                {
+                    MemoryEngine ample;
+                    ample.total_ram = total_16g;
+                    ample.mock_metal_used = 2 * kGiB;
+                    ample.host = 6 * kGiB;
+                    ample.small_host = 6 * kGiB;
+                    ample.mock_vm_stats = {3 * kGiB, 1 * kGiB, 6 * kGiB, 0, true, 1, 0};
+                    int calls = 0;
+                    ample.set_host_reclaim_hook([&](size_t) -> size_t {
+                        ++calls;
+                        return size_t(1) << 30;
+                    });
+                    ample.grow(4097);
+                    require(ample.covered() == 8192 && calls == 0 && !ample.pending_free_active(),
+                            "9a: ample headroom must not invoke host_reclaim_hook_");
+                }
+
+                // 9b. Dense model (exp_ == nullptr) with clamped-zero avail < host_reserve (1536 MiB)
+                //     and 100% lagging XNU VM counters: hook receives FULL unclamped deficit (below_res + peak),
+                //     pageable pending-free recovers headroom cleanly, and metal_pending_free_ resets on exit.
+                {
+                    MemoryEngine dense;
+                    dense.total_ram = total_16g;
+                    dense.mock_metal_used = 2 * kGiB;
+                    const size_t hres16 = dense.host_reserve(); // 1536 MiB
+                    const size_t below_res = size_t(200) << 10; // 200 KiB below reserve -> room clamped to 0
+                    const uint64_t avail0 = uint64_t(hres16 - below_res);
+                    dense.host = avail0;
+                    dense.small_host = avail0;
+                    // wired (6000) + comp (4800) > 65% of 16 GiB -> stays strictly on file_backed (avail0).
+                    dense.mock_vm_stats = {6000 * kMiB, 4800 * kMiB, avail0, 3000 * kMiB, true, 2, 0};
+
+                    int calls = 0;
+                    size_t seen_need = 0;
+                    dense.set_host_reclaim_hook([&](size_t need) -> size_t {
+                        ++calls;
+                        seen_need = need;
+                        // Simulate 100% lagging XNU counters: dense.host stays unchanged!
+                        return below_res + kPeak8192 + (size_t(16) << 10);
+                    });
+                    dense.grow(4097);
+                    require(calls == 1 && seen_need == below_res + kPeak8192,
+                            "9b: dense model hook must receive full unclamped avail_need across host_reserve");
+                    require(dense.covered() == 8192 && !dense.pending_free_active(),
+                            "9b: dense model KV growth should succeed via pageable pending-free and restore snapshot");
+                }
+
+                // 9c. P0 #1 OOM guard invariant on real metal_cover(): pageable heap free must NEVER reduce
+                //     effective wired_bytes below the 65% (wired + comp) threshold to jump to reclaimable_bytes!
+                {
+                    MemoryEngine guarded;
+                    guarded.total_ram = total_16g;
+                    guarded.mock_metal_used = 2 * kGiB;
+                    // wired (6000) + comp (4800) = 10800 MiB > 65% (10649 MiB); file_backed = 1200 MiB, reclaim = 4500 MiB.
+                    guarded.host = 1200 * kMiB;
+                    guarded.small_host = 1200 * kMiB;
+                    guarded.mock_vm_stats = {6000 * kMiB, 4800 * kMiB, 4500 * kMiB, 2000 * kMiB, true, 2, 0};
+                    int calls = 0;
+                    guarded.set_host_reclaim_hook([&](size_t) -> size_t {
+                        ++calls;
+                        // Free 200 MiB pageable heap: 1200 + 200 = 1400 MiB < 1536 MiB reserve (still short!).
+                        // If pageable free wrongly lowered wired_bytes, 5800 + 4800 = 10600 <= 10649 would jump to 4700 MiB!
+                        return size_t(200) * kMiB;
+                    });
+                    bool threw_kvfull = false;
+                    try {
+                        guarded.grow(4097);
+                    } catch (const strata::poly::KvFull&) {
+                        threw_kvfull = true;
+                    }
+                    require(calls == 1 && threw_kvfull && guarded.covered() == 4096 && !guarded.pending_free_active(),
+                            "9c: pageable free must not disengage 65% wired+compressor OOM guard in metal_cover()");
+                }
+
+                // 9d. Process-local cap_room-only bottleneck: host_reclaim_hook_ must NOT be called.
+                {
+                    MemoryEngine cap_only;
+                    cap_only.total_ram = total_16g;
+                    const size_t cap16 = cap_only.small_cap();
+                    cap_only.mock_metal_used = cap16 - (size_t(16) << 10); // cap_room = 16 KiB < 64 KiB peak
+                    cap_only.host = 8 * kGiB;
+                    cap_only.small_host = 8 * kGiB;
+                    cap_only.mock_vm_stats = {3 * kGiB, 1 * kGiB, 8 * kGiB, 0, true, 1, 0};
+                    int calls = 0;
+                    cap_only.set_host_reclaim_hook([&](size_t) -> size_t {
+                        ++calls;
+                        return size_t(512) * kMiB;
+                    });
+                    bool threw_kvfull = false;
+                    try {
+                        cap_only.grow(4097);
+                    } catch (const strata::poly::KvFull&) {
+                        threw_kvfull = true;
+                    }
+                    require(calls == 0 && threw_kvfull && cap_only.covered() == 4096,
+                            "9d: cap_room-only shortfall must not invoke host_reclaim_hook_");
+                }
+
+                // 9e. Hook clearing via set_host_reclaim_hook({}): previous callback is no longer invoked.
+                {
+                    MemoryEngine cleared;
+                    cleared.total_ram = total_16g;
+                    cleared.mock_metal_used = 2 * kGiB;
+                    cleared.host = 1000 * kMiB;
+                    cleared.small_host = 1000 * kMiB;
+                    cleared.mock_vm_stats = {6000 * kMiB, 4800 * kMiB, 1000 * kMiB, 2000 * kMiB, true, 2, 0};
+                    int calls = 0;
+                    cleared.set_host_reclaim_hook([&](size_t) -> size_t {
+                        ++calls;
+                        return size_t(1) << 30;
+                    });
+                    cleared.set_host_reclaim_hook({});
+                    bool threw_kvfull = false;
+                    try {
+                        cleared.grow(4097);
+                    } catch (const strata::poly::KvFull&) {
+                        threw_kvfull = true;
+                    }
+                    require(calls == 0 && threw_kvfull && cleared.covered() == 4096,
+                            "9e: cleared host_reclaim_hook_ must not be called");
+                }
+
+                // 9f. MoE Step 1 wired shrink with 100% lagging XNU VM counters credits wired pending-free
+                //     so KV growth succeeds without needlessly invoking host_reclaim_hook_.
+                {
+                    MemoryEngine moe_lag;
+                    moe_lag.total_ram = total_16g;
+                    moe_lag.attach_mock_exp(1024 * kMiB);
+                    moe_lag.mock_metal_used = 2 * kGiB;
+                    const size_t hres16 = moe_lag.host_reserve(); // 1536 MiB
+                    moe_lag.host = hres16 + (size_t(16) << 10);   // room = 16 KiB < 64 KiB peak
+                    moe_lag.small_host = moe_lag.host;
+                    moe_lag.mock_vm_stats = {5000 * kMiB, 2000 * kMiB, hres16 + (size_t(16) << 10), 1000 * kMiB,
+                                             true, 1, 0};
+                    // Resize shrinks metal_cache_bytes_ by 512 MiB, while host & mock_vm_stats lag completely!
+                    moe_lag.on_resize = [&](size_t) {};
+                    int hook_calls = 0;
+                    moe_lag.set_host_reclaim_hook([&](size_t) -> size_t {
+                        ++hook_calls;
+                        return size_t(512) * kMiB;
+                    });
+                    moe_lag.grow(4097);
+                    require(moe_lag.resizes == 1 && moe_lag.resized_to == 512 * kMiB && moe_lag.covered() == 8192,
+                            "9f: MoE Step 1 wired shrink under lagging XNU counters should grow KV via wired pending-free");
+                    require(hook_calls == 0 && !moe_lag.pending_free_active(),
+                            "9f: MoE Step 1 wired shrink satisfying peak must not needlessly invoke host_reclaim_hook_");
+                }
+
+                // 9g. MoE wired shrink + residual deficit falling through to host_reclaim_hook_:
+                //     wired pending-free credit (256 MiB) stays active while computing the residual host reclaim
+                //     target (244 MiB + peak, NOT 500 MiB + peak) and composes with pageable free without double-count.
+                {
+                    MemoryEngine fused;
+                    fused.total_ram = total_16g;
+                    fused.attach_mock_exp(256 * kMiB);
+                    fused.mock_metal_used = 2 * kGiB;
+                    const size_t hres16 = fused.host_reserve(); // 1536 MiB
+                    const size_t below_res = size_t(500) * kMiB;
+                    const uint64_t avail0 = uint64_t(hres16 - below_res); // 1036 MiB
+                    fused.host = avail0;
+                    fused.small_host = avail0;
+                    // wired (6200) - 256 + comp (4800) = 10744 MiB > 65% (10649 MiB) -> stays strictly on file_backed.
+                    fused.mock_vm_stats = {6200 * kMiB, 4800 * kMiB, avail0, 3000 * kMiB, true, 2, 0};
+                    int hook_calls = 0;
+                    size_t seen_need = 0;
+                    const size_t expected_residual = (below_res - size_t(256) * kMiB) + kPeak8192;
+                    fused.set_host_reclaim_hook([&](size_t need) -> size_t {
+                        ++hook_calls;
+                        seen_need = need;
+                        return expected_residual + (size_t(16) << 10);
+                    });
+                    fused.grow(4097);
+                    require(fused.cache_bytes() == 0 && fused.covered() == 8192,
+                            "9g: MoE shrink + residual host reclaim should compose wired+pageable pending-free and grow KV");
+                    require(hook_calls == 1 && seen_need == expected_residual,
+                            "9g: host_reclaim_hook_ must receive exact residual deficit after wired shrink credit");
+                    require(!fused.pending_free_active(),
+                            "9g: nested wired+pageable MetalPendingFreeGuard must restore metal_pending_free_");
+                }
+
+                // 9h. Frozen experts (`exp_ && freeze_experts_`): host_reclaim_hook_ rescues KV growth without
+                //     touching experts when it covers the deficit, and preserves the frozen-experts KvFull when not.
+                {
+                    MemoryEngine frozen_ok;
+                    frozen_ok.total_ram = total_16g;
+                    frozen_ok.attach_mock_exp(512 * kMiB);
+                    frozen_ok.freeze_policy();
+                    frozen_ok.mock_metal_used = 2 * kGiB;
+                    const size_t hres16 = frozen_ok.host_reserve();
+                    const size_t below_res = size_t(200) << 10;
+                    const uint64_t avail0 = uint64_t(hres16 - below_res);
+                    frozen_ok.host = avail0;
+                    frozen_ok.small_host = avail0;
+                    frozen_ok.mock_vm_stats = {6000 * kMiB, 4800 * kMiB, avail0, 3000 * kMiB, true, 2, 0};
+                    int calls = 0;
+                    frozen_ok.set_host_reclaim_hook([&](size_t need) -> size_t {
+                        ++calls;
+                        return need + (size_t(16) << 10);
+                    });
+                    frozen_ok.grow(4097);
+                    require(calls == 1 && frozen_ok.resizes == 0 && frozen_ok.cache_bytes() == 512 * kMiB &&
+                                frozen_ok.covered() == 8192 && !frozen_ok.pending_free_active(),
+                            "9h: frozen experts with sufficient host reclaim must grow KV without shrinking experts");
+
+                    MemoryEngine frozen_oom;
+                    frozen_oom.total_ram = total_16g;
+                    frozen_oom.attach_mock_exp(512 * kMiB);
+                    frozen_oom.freeze_policy();
+                    frozen_oom.mock_metal_used = 2 * kGiB;
+                    frozen_oom.host = avail0;
+                    frozen_oom.small_host = avail0;
+                    frozen_oom.mock_vm_stats = {6000 * kMiB, 4800 * kMiB, avail0, 3000 * kMiB, true, 2, 0};
+                    int oom_calls = 0;
+                    frozen_oom.set_host_reclaim_hook([&](size_t) -> size_t {
+                        ++oom_calls;
+                        return 0;
+                    });
+                    std::string err;
+                    try {
+                        frozen_oom.grow(4097);
+                    } catch (const strata::poly::KvFull& e) {
+                        err = e.what();
+                    }
+                    require(oom_calls == 1 && frozen_oom.resizes == 0 && frozen_oom.covered() == 4096 &&
+                                err.find("frozen experts") != std::string::npos && !frozen_oom.pending_free_active(),
+                            "9h: frozen experts with insufficient host reclaim must preserve frozen-experts KvFull error");
+                }
+            }
         }
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }

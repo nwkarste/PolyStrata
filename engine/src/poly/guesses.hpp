@@ -214,11 +214,7 @@ public:
         for (int i = 0; i < n; ++i) last_p_[i] = p[i];
         last_n_ = n;
         if (n <= 0) return 0;
-        static const bool force_max = [] {
-            const char* v = std::getenv("STRATA_POLY_DCUT_FORCE_MAX");
-            return v && v[0] == '1';
-        }();
-        if (force_max) return n;
+        if (dcut_force_max()) return n;
 
         // Estimate marginal verify cost per extra token from fresh measured latencies
         const double step = fixed_ ? (0.25 * one_) : estimate_step_ms(n + 1);
@@ -280,6 +276,8 @@ public:
     }
 
     bool has_ask_ms() const { return fresh(asked_at_) && ask_ms_ > 0.0; }
+    double ask_ms() const { return (!fixed_ && fresh(asked_at_)) ? ask_ms_ : 0.0; }
+    double round_ask_ms() const { return round_ask_ms_; }
 
     /// Estimated verify window cost (ms) for `t` tokens using live measured latencies + `ask_base` draft cost.
     double estimate_window_ms(int t, double ask_base = -1.0) const {
@@ -374,6 +372,12 @@ public:
         return v[0] == '0' ? 0 : 1;
     }
 
+    /// Set default dcut minimum marginal slope (fraction of one_ per extra token) used when
+    /// STRATA_POLY_DCUT_MIN_SLOPE is unset (default 0.16).
+    void set_default_min_slope(double v) noexcept {
+        if (v > 0.0 && v < 0.9) default_min_slope_ = v;
+    }
+
     static bool dcut_enabled() {
         static const bool on = [] {
             const char* v = std::getenv("STRATA_DCUT");
@@ -382,11 +386,21 @@ public:
         return on;
     }
 
+    static bool dcut_force_max() {
+        static const bool force_max = [] {
+            const char* v = std::getenv("STRATA_POLY_DCUT_FORCE_MAX");
+            return v && v[0] == '1';
+        }();
+        return force_max;
+    }
+
     /// The round is over: a window of t tokens wrote `wrote` of them in `ms`.  Returns the time as it counts,
-    /// which is the policy's too: none for a round that recorded launches, which took many rounds' time.
+    /// which is the policy's too: none for a round that recorded launches or had cold-expert swap warm-up churn,
+    /// which took many rounds' time and would otherwise pollute `ms_[t]` or falsely trip `gate`.
     /// `fused`: true when the window also ran the next round's draft block inside the same GPU sync.
-    double end(int t, int wrote, double ms, bool recorded, bool fused = false) {
-        if (recorded) {
+    /// `warmup`: true when cold experts were swapped into VRAM during this round (Magnitude 60f1ffe3e).
+    double end(int t, int wrote, double ms, bool recorded, bool fused = false, bool warmup = false) {
+        if (recorded || warmup) {
             ask_ms_ = prev_ask_ms_;
             asked_at_ = prev_asked_at_;
             return 0.0;
@@ -422,14 +436,15 @@ private:
             }
         if (hi >= 2 && one_ > 0.0) {
             const double slope = (ms_[hi] - one_) / double(hi - 1);
-            static const double min_slope = [] {
+            static const double env_min_slope = [] {
                 const char* v = std::getenv("STRATA_POLY_DCUT_MIN_SLOPE");
                 if (v && *v) {
                     const double x = std::atof(v);
                     if (x > 0.0 && x < 0.9) return x;
                 }
-                return 0.16;
+                return -1.0;
             }();
+            const double min_slope = env_min_slope > 0.0 ? env_min_slope : default_min_slope_;
             return std::clamp(slope, min_slope * one_, 0.95 * one_);
         }
         return 0.25 * one_;
@@ -460,6 +475,7 @@ private:
     int asked_ = 0;
     double round_ask_ms_ = 0.0;
     double one_ = 1.0, more_ = kUnmeasured, sure_ = 1.0, tokens_ = 1.0;
+    double default_min_slope_ = 0.16;
 };
 
 }  // namespace strata::poly

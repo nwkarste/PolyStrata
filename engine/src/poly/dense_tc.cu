@@ -7,6 +7,9 @@
 #include "vram_physical.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#if defined(STRATA_USE_HIP)
+#include "strata/kernels/hip_unsloth_wmma.hpp"
+#endif
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -17,9 +20,17 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+
+// Local patch: __grid_constant__ needs compute_70+; drop it for Pascal (sm_6x) device passes.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#define STRATA_GRID_CONST
+#else
+#define STRATA_GRID_CONST __grid_constant__
+#endif
 
 namespace strata::poly {
 namespace {
@@ -174,7 +185,7 @@ __device__ __forceinline__ void th_mma(float (&d)[4], const uint32_t (&a)[4], ui
 
 template <bool F16>
 __global__ void __launch_bounds__(128)
-thin_kernel(const uint16_t* __restrict__ X, const __grid_constant__ ThinSegs sg, int T, int K, float beta) {
+thin_kernel(const uint16_t* __restrict__ X, const STRATA_GRID_CONST ThinSegs sg, int T, int K, float beta) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     int seg = 0;
     while (seg + 1 < sg.n && static_cast<int>(blockIdx.x) >= sg.tile0[seg + 1]) ++seg;
@@ -304,9 +315,18 @@ bool thin_device_sm80() noexcept {
 #endif  // CUDA SM80+ thin_kernel
 
 bool gemm_bf16_f32(void* blas, const uint16_t* w_bf16, const uint16_t* x_bf16, float* y_f32,
-                   int m, int n, int k, int ldc, float alpha) {
+                   int m, int n, int k, int ldc, float alpha, void* stream) {
     const float beta = 0.0f;
 #if defined(STRATA_USE_HIP)
+    static const bool use_wmma = [] {
+        const char* v = std::getenv("STRATA_POLY_HIP_DENSE_WMMA");
+        return !(v && v[0] == '0');
+    }();
+    if (use_wmma && alpha == 1.0f && ldc == m &&
+        strata::kernels::hip_unsloth::hip_unsloth_wmma_gemm_bf16(
+            x_bf16, k, w_bf16, k, y_f32, n, m, k, ldc, 0.0f, stream)) {
+        return true;
+    }
     const cublasStatus_t st = cublasGemmEx(
         static_cast<cublasHandle_t>(blas), CUBLAS_OP_T, CUBLAS_OP_N,
         m, n, k, &alpha,
@@ -316,6 +336,7 @@ bool gemm_bf16_f32(void* blas, const uint16_t* w_bf16, const uint16_t* x_bf16, f
         y_f32, CUDA_R_32F, ldc,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
 #else
+    (void) stream;
     const cublasStatus_t st = cublasGemmEx(
         static_cast<cublasHandle_t>(blas), CUBLAS_OP_T, CUBLAS_OP_N,
         m, n, k, &alpha,
@@ -330,13 +351,14 @@ bool gemm_bf16_f32(void* blas, const uint16_t* w_bf16, const uint16_t* x_bf16, f
 
 }  // namespace
 
-DenseTc::DenseTc() noexcept {
+DenseTc::DenseTc(bool keep_scratch) noexcept {
 #if !defined(STRATA_USE_HIP)
     int dev = 0, major = 0;
     if (cudaGetDevice(&dev) == cudaSuccess &&
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
         major >= 8) {
         sm80_ = true;
+        keep_ = keep_scratch;
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (size_t(16) << 30)) {
             w_cap_bytes_ = kWTileWideBytes;
@@ -348,11 +370,27 @@ DenseTc::DenseTc() noexcept {
         (void) cudaGetLastError();
     }
 #else
-    sm80_ = false;
+    if (strata::kernels::hip_unsloth::hip_wmma_device_available()) {
+        sm80_ = true;
+        keep_ = keep_scratch;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (size_t(16) << 30)) {
+            w_cap_bytes_ = kWTileWideBytes;
+        } else {
+            (void) cudaGetLastError();
+            w_cap_bytes_ = kWTileTightBytes;
+        }
+    } else {
+        (void) keep_scratch;
+        sm80_ = false;
+    }
 #endif
 }
 
-DenseTc::~DenseTc() { release(); }
+DenseTc::~DenseTc() {
+    kept_ = false;
+    release();
+}
 
 bool DenseTc::enabled() noexcept {
     static const bool on = [] {
@@ -460,16 +498,13 @@ bool DenseTc::thin_gemm(bool f16, const uint16_t* x, const ThinSeg* segs, int ns
 
 bool DenseTc::supported(int ggml_type, int n_in, int n_out, int n) const noexcept {
     if (!sm80_ || !enabled()) return false;
-    if (ggml_type == kTypeQ8Planes_Id && prefill_q8::q8_tc_enabled()) {
+    if ((ggml_type == kTypeQ8Planes_Id || ggml_type == kTypeQ8_0_Id) && prefill_q8::q8_tc_enabled()) {
         return n >= 32 && n_in >= 64 && n_out >= 32 && (n_in % 32) == 0;
     }
-    if (n < min_rows()) return false;
-    if (ggml_type == kTypeQ8_0_Id && prefill_q8::q8_tc_enabled()) {
-        return n_in >= 64 && n_out >= 32 && (n_in % 32) == 0;
-    }
     if (ggml_type == kTypeBF16_Id) {
-        return n_in >= 256 && n_out >= 32 && (n_in % 8) == 0;
+        return n >= 32 && n_in >= 256 && n_out >= 32 && (n_in % 8) == 0;
     }
+    if (n < min_rows()) return false;
     // Keep Strata's INT8 Tensor Core kernel (i8m_kernel) for quantized types it already handles;
     // only accelerate quantized dense projections that would otherwise fall back to slower paths.
     if (strata::kernels::gemm_iq_i8_takes(ggml_type, n_in)) return false;
@@ -536,7 +571,8 @@ bool DenseTc::ensure_q8_act(size_t bytes, void* stream) noexcept {
         q8_act_bytes_ = 0;
     }
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < bytes + kVramHeadroomBytes) {
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+        strata::poly::sizing_free_bytes(free_b) < bytes + kVramHeadroomBytes) {
         (void) cudaGetLastError();
         return false;
     }
@@ -559,7 +595,8 @@ bool DenseTc::ensure_q8_wscale(size_t bytes, void* stream) noexcept {
         q8_wscale_bytes_ = 0;
     }
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < bytes + kVramHeadroomBytes) {
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
+        strata::poly::sizing_free_bytes(free_b) < bytes + kVramHeadroomBytes) {
         (void) cudaGetLastError();
         return false;
     }
@@ -573,7 +610,43 @@ bool DenseTc::ensure_q8_wscale(size_t bytes, void* stream) noexcept {
     return true;
 }
 
+void DenseTc::note(int ggml_type, int n_in, int n_out) noexcept {
+    if (!keep_ || n_in <= 0 || n_out <= 0) return;
+    if (ggml_type == kTypeQ8_0_Id || ggml_type == kTypeQ8Planes_Id) {
+        if (!prefill_q8::q8_tc_enabled() || (n_in % 32) != 0) return;
+        note_q8_in_ = std::max(note_q8_in_, n_in);
+        note_q8_sc_ = std::max(note_q8_sc_, prefill_q8::scale_plane_bytes(n_out, n_in));
+        return;
+    }
+    if (!supported(ggml_type, n_in, n_out, 1 << 20)) return;   // what the BF16 path takes of a large batch
+    note_bf16_in_ = std::max(note_bf16_in_, n_in);
+    if (ggml_type != kTypeBF16_Id)
+        note_bf16_w_ = std::max(note_bf16_w_, (size_t) n_in * (size_t) n_out * sizeof(uint16_t));
+}
+
+void DenseTc::reserve(int max_rows) noexcept {
+    if (!keep_ || max_rows <= 0 || kept_) return;
+    bool ok = true;
+    if (note_bf16_in_ > 0) ok &= ensure_x((size_t) max_rows * (size_t) note_bf16_in_ * sizeof(uint16_t), nullptr);
+    if (note_bf16_w_ > 0) ok &= ensure_w(std::min(note_bf16_w_, w_cap_bytes_), nullptr);
+    if (note_q8_in_ > 0) {
+        ok &= ensure_q8_act(prefill_q8::act_bytes(max_rows, note_q8_in_), nullptr);
+        // mul_q8_planes_multi()'s transposed scales: up to kMaxSegments planes, each 16-byte aligned
+        ok &= ensure_q8_wscale((size_t) prefill_q8::kMaxSegments * ((note_q8_sc_ + 15u) & ~size_t(15u)), nullptr);
+    }
+    if (!ok) {   // allocated in each read then, as without keep_scratch
+        release();
+        std::fprintf(stderr, "strata-poly: DenseTc: not enough VRAM to keep its prompt scratch, allocated per read\n");
+        return;
+    }
+    kept_ = x_bf16_ || w_bf16_ || q8_act_ || q8_wscale_;
+    if (kept_)
+        std::fprintf(stderr, "strata-poly: DenseTc: %.1f MiB of prompt scratch kept\n",
+                     (double) (x_bytes_ + w_bytes_ + q8_act_bytes_ + q8_wscale_bytes_) / (1 << 20));
+}
+
 void DenseTc::release() noexcept {
+    if (kept_) return;   // reserve()'s
     if (x_bf16_) {
         cudaFree(x_bf16_);
         x_bf16_ = nullptr;
@@ -604,7 +677,7 @@ bool DenseTc::mul_prepared(void* blas, int ggml_type, const void* w, float scale
             const ThinSeg s{static_cast<const uint16_t*>(w), y, n_out, n_out, scale};
             if (thin_gemm(false, x_bf16_, &s, 1, n, n_in, 0.0f, stream)) return true;
         }
-        return gemm_bf16_f32(blas, static_cast<const uint16_t*>(w), x_bf16_, y, n_out, n, n_in, n_out, scale);
+        return gemm_bf16_f32(blas, static_cast<const uint16_t*>(w), x_bf16_, y, n_out, n, n_in, n_out, scale, stream);
     }
 
     const size_t full_w_bytes = static_cast<size_t>(n_out) * static_cast<size_t>(n_in) * sizeof(uint16_t);
@@ -630,7 +703,7 @@ bool DenseTc::mul_prepared(void* blas, int ggml_type, const void* w, float scale
             const ThinSeg s{w_bf16_, y + row0, m, n_out, scale};
             if (thin_gemm(false, x_bf16_, &s, 1, n, n_in, 0.0f, stream)) continue;
         }
-        if (!gemm_bf16_f32(blas, w_bf16_, x_bf16_, y + row0, m, n, n_in, n_out, scale)) return false;
+        if (!gemm_bf16_f32(blas, w_bf16_, x_bf16_, y + row0, m, n, n_in, n_out, scale, stream)) return false;
     }
     return true;
 }

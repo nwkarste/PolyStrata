@@ -1,9 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <initializer_list>
 #include <limits>
 #include <vector>
 
@@ -20,6 +22,22 @@ inline uint64_t parse_wddm_vram_floor_bytes(const char* env_value) {
     return mib > 0 ? (static_cast<uint64_t>(mib) << 20) : 0;
 }
 
+inline bool parse_max_vram_mib(const char* value, int& out_mib) {
+    if (value == nullptr || *value == '\0') return false;
+    if (value[0] < '0' || value[0] > '9') return false;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long parsed = std::strtoull(value, &end, 10);
+    if (errno == ERANGE || end == value || *end != '\0') return false;
+    if (parsed > static_cast<unsigned long long>(std::numeric_limits<int>::max())) return false;
+    out_mib = static_cast<int>(parsed);
+    return true;
+}
+
+inline uint64_t max_vram_mib_to_bytes(int mib) {
+    return mib > 0 ? (static_cast<uint64_t>(mib) << 20) : 0;
+}
+
 inline uint64_t vram_saturating_add(uint64_t a, uint64_t b) {
     return std::numeric_limits<uint64_t>::max() - a < b ? std::numeric_limits<uint64_t>::max() : a + b;
 }
@@ -33,9 +51,50 @@ inline uint64_t vram_saturating_mul(uint64_t a, uint64_t b) {
     return a > std::numeric_limits<uint64_t>::max() / b ? std::numeric_limits<uint64_t>::max() : a * b;
 }
 
+/// Inputs for the Windows AMD iGPU WDDM Shared (NON_LOCAL) spill guard.
+/// Subtracts intentional Shared UMA expert slabs (`intentional_shared_bytes`) before measuring WDDM spill
+/// above `shared_baseline_bytes`, and combines spill excess with OS RAM floor shortfall via `std::max`
+/// (never `+=`) gated on active spill so desktop RAM usage without GPU spill never penalizes Dedicated VRAM.
+struct WddmSharedGuardInput {
+    uint64_t shared_used_bytes = 0;         ///< max(PDH adapter Shared Usage, DXGI NON_LOCAL CurrentUsage)
+    uint64_t intentional_shared_bytes = 0;  ///< Engine's intentional shared_exp_slabs_ allocation
+    uint64_t os_avail_phys_bytes = 0;       ///< MEMORYSTATUSEX::ullAvailPhys
+    uint64_t os_total_phys_bytes = 0;       ///< MEMORYSTATUSEX::ullTotalPhys
+    bool have_os_mem = false;
+    uint64_t shared_baseline_bytes = uint64_t(2) << 30;  ///< <= 2 GiB normal DWM / pinned overhead
+    uint64_t os_ram_floor_bytes = uint64_t(3) << 30;     ///< >= 3 GiB OS RAM floor on carveout APUs
+    uint64_t carveout_os_max_bytes = uint64_t(36) << 30;
+};
+
+inline uint64_t compute_wddm_shared_guard_tax(const WddmSharedGuardInput& in) {
+    const uint64_t spill_shared = vram_saturating_sub(in.shared_used_bytes, in.intentional_shared_bytes);
+    const uint64_t excess_shared = vram_saturating_sub(spill_shared, in.shared_baseline_bytes);
+    if (excess_shared == 0) return 0;
+    uint64_t os_shortfall = 0;
+    if (in.have_os_mem && in.os_total_phys_bytes > 0 && in.os_total_phys_bytes <= in.carveout_os_max_bytes &&
+        in.os_avail_phys_bytes < in.os_ram_floor_bytes) {
+        os_shortfall = in.os_ram_floor_bytes - in.os_avail_phys_bytes;
+    }
+    return std::max(excess_shared, os_shortfall);
+}
+
+/// Compute Linux AMD iGPU UMA free-budget cap from `/proc/meminfo` `MemAvailable` plus any dedicated BIOS
+/// VRAM carveout free bytes (`/sys/bus/pci/devices/<bdf>/mem_info_vram_{total,used}`), which live outside
+/// `MemAvailable`. Prevents OOM on small-carveout APUs without discarding large BIOS VRAM carveouts.
+inline uint64_t compute_linux_hip_uma_free_cap(uint64_t hip_free_bytes,
+                                               uint64_t mem_available_bytes,
+                                               uint64_t carveout_free_bytes) {
+    if (mem_available_bytes == 0) return hip_free_bytes;
+    const uint64_t os_headroom = std::min<uint64_t>(uint64_t(3) << 30, mem_available_bytes / 8);
+    const uint64_t ram_usable = vram_saturating_sub(mem_available_bytes, os_headroom);
+    const uint64_t safe_uma = vram_saturating_add(ram_usable, carveout_free_bytes);
+    return std::min(hip_free_bytes, safe_uma);
+}
+
 struct VramBudgetConfig {
     uint64_t reserve_bytes = 0;       // ShrinkAndFree / cover() minimum margin
     uint64_t grow_reserve_bytes = 0;  // GrowCache target margin (0 => falls back to reserve_bytes)
+    uint64_t max_vram_bytes = 0;      // opt-in (--max-vram-mib / STRATA_MAX_VRAM_MIB): per-model ceiling (0 => disabled)
     uint64_t wddm_floor_bytes = kDefaultWddmVramFloorBytes;
     uint64_t arena_hysteresis_bytes = kDefaultArenaHysteresisBytes;
     int64_t poll_interval_ms = kDefaultVramPollIntervalMs;
@@ -49,6 +108,7 @@ struct VramBudgetSnapshot {
     uint64_t dxgi_budget_bytes = 0;
     uint64_t dxgi_usage_bytes = 0;
     uint64_t cuda_free_bytes = 0;
+    uint64_t engine_used_bytes = 0;   // this process's total committed VRAM (includes vpool_bytes)
     uint64_t vpool_bytes = 0;
     uint64_t kv_step_bytes = 0;
     uint64_t extra_need_bytes = 0;
@@ -73,6 +133,37 @@ struct VramPressureDecision {
     uint64_t grow_budget_bytes = 0;
     bool can_cover_need = true;
 };
+
+struct MaxVramCacheCapResult {
+    uint64_t capped_cache_bytes = 0;
+    uint64_t mandatory_bytes = 0;
+    bool clamped = false;
+    bool mandatory_exceeds_cap = false;
+};
+
+inline MaxVramCacheCapResult clamp_cache_budget_to_max_vram(uint64_t requested_cache_bytes,
+                                                            uint64_t max_vram_bytes,
+                                                            uint64_t engine_used_bytes,
+                                                            uint64_t post_cache_bytes,
+                                                            uint64_t vpool_bytes = 0) {
+    MaxVramCacheCapResult r{};
+    const uint64_t active_used = vram_saturating_sub(engine_used_bytes, vpool_bytes);
+    r.mandatory_bytes = vram_saturating_add(active_used, post_cache_bytes);
+    if (max_vram_bytes == 0) {
+        r.capped_cache_bytes = requested_cache_bytes;
+        return r;
+    }
+    if (r.mandatory_bytes > max_vram_bytes) {
+        r.capped_cache_bytes = 0;
+        r.clamped = (requested_cache_bytes > 0);
+        r.mandatory_exceeds_cap = true;
+        return r;
+    }
+    const uint64_t cap_room = vram_saturating_sub(max_vram_bytes, r.mandatory_bytes);
+    r.capped_cache_bytes = std::min(requested_cache_bytes, cap_room);
+    r.clamped = (r.capped_cache_bytes < requested_cache_bytes);
+    return r;
+}
 
 inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, const VramBudgetSnapshot& snap) {
     VramPressureDecision d{};
@@ -108,7 +199,11 @@ inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, co
     const uint64_t cuda_req = vram_saturating_add(cuda_base_margin, cuda_new_need);
     const uint64_t cuda_over = vram_saturating_sub(cuda_req, snap.cuda_free_bytes);
 
-    const uint64_t deficit = std::max(dxgi_over, cuda_over);
+    const uint64_t cap_req = vram_saturating_add(snap.engine_used_bytes, cuda_new_need);
+    const uint64_t cap_over =
+        cfg.max_vram_bytes > 0 ? vram_saturating_sub(cap_req, cfg.max_vram_bytes) : 0;
+
+    const uint64_t deficit = std::max({dxgi_over, cuda_over, cap_over});
     if (deficit > 0) {
         d.action = VramPressureAction::ShrinkAndFree;
         d.shrink_target_bytes = deficit;
@@ -134,7 +229,13 @@ inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, co
                  : std::numeric_limits<uint64_t>::max();
     const uint64_t cuda_available = vram_saturating_add(snap.cuda_free_bytes, snap.vpool_bytes);
     const uint64_t cuda_headroom = vram_saturating_sub(cuda_available, cuda_keep_with_slack);
-    const uint64_t headroom = std::min(dxgi_headroom, cuda_headroom);
+
+    const uint64_t engine_effective_grow_usage = vram_saturating_sub(snap.engine_used_bytes, snap.vpool_bytes);
+    const uint64_t cap_headroom =
+        cfg.max_vram_bytes > 0
+            ? vram_saturating_sub(cfg.max_vram_bytes, vram_saturating_add(engine_effective_grow_usage, slack))
+            : std::numeric_limits<uint64_t>::max();
+    const uint64_t headroom = std::min({dxgi_headroom, cuda_headroom, cap_headroom});
 
     if (headroom >= cfg.arena_hysteresis_bytes && cfg.arena_hysteresis_bytes > 0) {
         d.action = VramPressureAction::GrowCache;
@@ -170,6 +271,11 @@ inline uint64_t reclaimable_cache_headroom_bytes(const VramBudgetConfig& cfg,
         const uint64_t dxgi_free = vram_saturating_sub(snap.dxgi_budget_bytes, snap.dxgi_usage_bytes);
         const uint64_t dxgi_room = vram_saturating_sub(dxgi_free, dxgi_floor);
         room = std::min(room, dxgi_room);
+    }
+    if (cfg.max_vram_bytes > 0) {
+        const uint64_t cap_free = vram_saturating_sub(cfg.max_vram_bytes, snap.engine_used_bytes);
+        const uint64_t cap_room = vram_saturating_sub(cap_free, static_cast<uint64_t>(slack_bytes));
+        room = std::min(room, cap_room);
     }
     return room;
 }

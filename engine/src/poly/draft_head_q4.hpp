@@ -118,11 +118,17 @@ inline bool load_draft_vocab_file(const std::string& path, int64_t n_vocab, std:
     return true;
 }
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
 
-#if !defined(STRATA_USE_HIP)
+// zero-copy indexed head (qwen4.cu): CUDA and Wave32 HIP (SYCL gathers the curated rows instead)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906)
+/// Runtime check that the active GPU uses 32-lane warps (always true on CUDA; checks warpSize == 32 on HIP so
+/// Wave64 CDNA devices such as gfx90a/gfx942 do not execute Wave32-hardcoded kernels).
+bool q4_draft_head_wave32();
+
 inline bool q4_draft_head_indexed_supported(uint32_t type) {
-    return type == 0 || type == 1 || type == 30 || type == 8 || type == 12 || type == 13 || type == 14;
+    return q4_draft_head_wave32() &&
+           (type == 0 || type == 1 || type == 30 || type == 8 || type == 12 || type == 13 || type == 14);
 }
 
 // xq is the Q8_1 activation from the MTP mixer. Float formats use x directly.
@@ -163,7 +169,7 @@ void q4_draft_head_gather_rows(const void* src, int64_t row_bytes, const int32_t
 /// and probability into `*out` (which may be mapped host memory).
 void q4_likeliest_remap(const float* logits, int n, const int32_t* vocab_dev, Likeliest* out, void* stream);
 
-#endif  // !STRATA_GPU_METAL && !STRATA_GPU_SYCL
+#endif  // !STRATA_GPU_METAL
 
 #if defined(STRATA_GPU_METAL)
 /// Metal curated MTP draft head, zero-copy: y[t][o] = weights[row_ids[o]] . x[t] for `rows` (1..8) q8_1 input rows,

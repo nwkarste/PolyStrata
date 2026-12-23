@@ -129,10 +129,23 @@ HOLD_KEY = "_strata_hold"
 # and `shared_prefix_mib > 0` in INFO.  The server's own key in `sampling`, never a client's.
 PREFIX_AT_KEY = "_strata_prefix_at"
 
+# Extra explicit KV cache breakpoint positions (`GEN` / `BGEN` `extra_marks=p1,p2,...`) for engines that advertise
+# `radix_prefix=1` in INFO.  The server's own key in `sampling`, never a client's.
+EXTRA_MARKS_KEY = "_strata_extra_marks"
 
-# #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
-# "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
-# low-effort instruction in place of the xhigh one.  Both off by default.
+# Constrained decoding (grammar-guided JSON output and token-triggered tool-call grammar) keys for engines
+# that advertise `grammar=1` / `grammar_tool=1` in INFO. Server-internal keys in `sampling`, never accepted from a client.
+GRAMMAR_KEY = "_strata_grammar"
+GRAMMAR_TRIG_KEY = "_strata_gtrig"
+GRAMMAR_BAN_KEY = "_strata_gban"
+GRAMMAR_SPEC_KEY = "_strata_grammar_spec"
+GRAMMAR_TOOL_KEY = "_strata_gtool"
+GRAMMAR_REPLAY_KEY = "_strata_greplay"
+
+
+# #728: opt-in handling of reasoning that loops (which the single-token guard above cannot see).
+# "stop" ends the reply; "recover" (or true) swaps the xhigh instruction for low and keeps going.
+# "wrap" also detects repeated short lines and closes the thinking without changing sampling. Default: false.
 HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 
 
@@ -148,7 +161,7 @@ LOOP_WRAP_CHECK_EVERY = 128      # faster cadence in opt-in "wrap" mode so short
 LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-word passages seen three times
 
 
-LOOP_HESITATION_THRESHOLD = 0.65 # hesitation score threshold for short-line action-stub loops in <think>
+LOOP_HESITATION_THRESHOLD = 0.65  # hesitation score threshold for short-line action-stub loops in <think>
 
 
 LOOP_HISTORY_WORDS = 30000       # how far back the passages are counted (bounds the cost of a look)
@@ -332,42 +345,58 @@ class DegenerateLoopGuard:
         return None
 
 
-_HESITATION_NON_PROSE_RE = re.compile(r"[\{\}\[\]=<>\|;:/\\`]|^\d+[\.\)]|^[-*]\s")
+_HESITATION_FENCE_RE = re.compile(r"`{3,}|~{3,}")
+_HESITATION_NON_PROSE_RE = re.compile(
+    r'[{}\[\]=<>|;:/\\`()"#$]|^[-*+•](?:\s|$)|^\d+[.)]|^(?:true|false|null|none),?$', re.IGNORECASE
+)
+_HESITATION_WORD_RE = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
 
 
-def reasoning_hesitation_score(text):
-    """Detect short-line hesitation / action-stub loops inside <think> (e.g., repeating
-    'Let me run. / Let me write it. / OK. / Executing. / Let me do it.').
+def reasoning_hesitation_score(text: str) -> float:
+    """Score short prose loops like repeated 'Wait.' or 'Let me check.' in the last 16 non-empty lines.
 
-    Returns a score in [0.0, 1.0]; >= LOOP_HESITATION_THRESHOLD indicates a stuck hesitation loop.
-    Ignores code, structured JSON/markdown lists, and normal multi-sentence prose.
+    At least 15 lines in that window must be short prose. Earlier lines only establish whether a code fence is open.
+    The score is between 0 and 1; compare it with LOOP_HESITATION_THRESHOLD.
     """
-    lines = [re.sub(r"\s+", " ", ln).strip().lower() for ln in text.splitlines() if ln.strip()]
-    win = 16
-    if len(lines) < win:
+    window_lines = 16
+    recent: collections.deque[str | None] = collections.deque(maxlen=window_lines)
+    fence = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if fence:
+            recent.append(None)
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = ""
+        elif marker := _HESITATION_FENCE_RE.match(stripped):
+            fence = marker[0]
+            recent.append(None)
+        else:
+            recent.append(line)
+    if len(recent) < window_lines:
         return 0.0
-    tail = lines[-win:]
-    short = [ln for ln in tail if len(ln) <= 56 and len(ln.split()) <= 9]
-    if len(short) < win - 1:
+
+    prose = []
+    for line in recent:
+        if line is None or line.expandtabs(4).startswith("    "):
+            continue
+        line = " ".join(line.split())
+        if len(line) > 56 or _HESITATION_NON_PROSE_RE.search(line) or not any(c.isalpha() for c in line):
+            continue
+        words = tuple(_HESITATION_WORD_RE.findall(line.casefold().replace("’", "'")))
+        if 1 <= len(words) <= 9:
+            prose.append(words)
+    if len(prose) < window_lines - 1:
         return 0.0
-    non_prose = sum(1 for ln in tail if _HESITATION_NON_PROSE_RE.search(ln))
-    if non_prose >= 4:
-        return 0.0
-    norm = [re.sub(r"[^a-z0-9'\s]", "", ln).strip() for ln in tail]
-    norm = [ln for ln in norm if ln]
-    if len(norm) < win - 1:
-        return 0.0
-    hist = set(re.sub(r"[^a-z0-9'\s]", "", ln).strip() for ln in lines[max(0, len(lines) - 64):-win])
-    counts = collections.Counter(norm)
-    seen = sum(1 for ln in norm if ln in hist or counts[ln] >= 2) / len(norm)
-    words = re.findall(r"[a-z0-9_]+", " ".join(norm))
-    if len(words) < 20:
-        return 0.0
-    vocab_ratio = len(set(words)) / len(words)
-    if seen >= 0.75 and vocab_ratio <= 0.42:
-        return seen
-    if seen >= 0.50 and vocab_ratio <= 0.35:
-        return round(1.0 - vocab_ratio, 3)
+    counts = collections.Counter(prose)
+    repeated_line_fraction = sum(count for count in counts.values() if count >= 2) / len(prose)
+    words = [word for line in prose for word in line]
+    distinct_word_fraction = len(set(words)) / len(words)
+    if repeated_line_fraction >= 0.75 and distinct_word_fraction <= 0.42:
+        return repeated_line_fraction
+    if repeated_line_fraction >= 0.50 and distinct_word_fraction <= 0.35:
+        return round(1.0 - distinct_word_fraction, 3)
     return 0.0
 
 
@@ -398,21 +427,170 @@ def reasoning_repeat_coverage(text):
     return len(covered) / (len(words) - start)
 
 
+_IM_START = "<|im_start|>"
+_QWEN4_HIGH_EFFORTS = (
+    "Reasoning effort is set to xhigh.",
+    "Reasoning effort is set to high.",
+)
+_QWEN4_LOW_EFFORT = "Reasoning effort is set to low."
+_QWEN4_LOW_OR_OFF = (
+    _QWEN4_LOW_EFFORT,
+    "Reasoning effort is set to off.",
+)
+
+
+def _encode_plain_safe(tok, text: str) -> list[int] | None:
+    try:
+        return tok.encode(text, parse_special=False)
+    except KeyError:
+        return None
+
+
+def _encode_special_safe(tok, text: str) -> list[int] | None:
+    try:
+        return tok.encode(text, parse_special=True)
+    except KeyError:
+        return None
+
+
+def _has_qwen4_header(head_text: str, sys_prefix: str, bodies: tuple[str, ...]) -> bool:
+    for body in bodies:
+        full = sys_prefix + body
+        if head_text.startswith(full):
+            after = len(full)
+            if after == len(head_text) or head_text[after] == "\n":
+                return True
+    return False
+
+
+def _find_subseq(seq, sub) -> int:
+    n = len(sub)
+    if n == 0 or n > len(seq):
+        return -1
+    first = sub[0]
+    for i in range(len(seq) - n + 1):
+        if seq[i] == first and seq[i:i + n] == sub:
+            return i
+    return -1
+
+
 def focused_recovery_prompt(tok, ids, generated):
-    """The prompt's ids with the xhigh effort sentence of the first system message replaced by the low one, then
-    every token generated so far.  A splice of token ids: the prompt is never decoded and encoded again, so a literal
-    `</think>` or vision marker in it (#537, #554) stays what it was.  None when the sentence is not there as whole
-    tokens in the first system message (a user's text never counts).  No answer or end-of-thinking is inserted."""
-    end = tok.encode(IM_END, parse_special=True)
-    if len(end) != 1 or end[0] not in ids:
+    """The prompt's ids with the high/xhigh/medium effort instruction replaced by the low one, then every token
+    generated so far.  A splice of token ids: the prompt is never decoded and encoded again, so a literal `</think>`
+    or vision marker in it (#537, #554) stays what it was.  Checks (1) Turn-0 already-low/off early exit, (2) #458's
+    trailing real special-token `<|im_start|>system\\n` effort turn right before the final assistant turn (handling
+    `low` -> None, `medium`/`xhigh` -> `low`), and (3) Turn-0 Qwen3.8 `HIGH_EFFORT` or Qwen4 native effort line right
+    after `<|im_start|>system\\n` (requiring real special `<|im_start|>`/`<|im_end|>` token ids, so user text never
+    counts).  None when already low or no native effort instruction is found.  No answer or end-of-thinking is
+    inserted."""
+    end = _encode_special_safe(tok, IM_END)
+    if not end or len(end) != 1 or end[0] not in ids:
         return None
-    head = ids[:ids.index(end[0])]
-    if not tok.decode(head).startswith("<|im_start|>system\n"):
-        return None
-    old, new = tok.encode(HIGH_EFFORT, parse_special=False), tok.encode(LOW_EFFORT, parse_special=False)
-    for i in range(len(head) - len(old) + 1):
-        if head[i:i + len(old)] == old:
-            return ids[:i] + new + ids[i + len(old):] + list(generated)
+    end_id = end[0]
+    first_end = ids.index(end_id)
+    head = ids[:first_end]
+    head_text = tok.decode(head)
+    start = _encode_special_safe(tok, _IM_START)
+    start_id = start[0] if start and len(start) == 1 else None
+    sys_no_nl = _IM_START + "system"
+    sys_prefix = sys_no_nl + "\n"
+    real_turn0_sys = head_text.startswith(sys_prefix) and (start_id is None or (head and head[0] == start_id))
+    if real_turn0_sys:
+        # Turn-0 is already low/off (Qwen4 native line or Qwen3.8 LOW_EFFORT): never rewrite anything.
+        if _has_qwen4_header(head_text, sys_prefix, _QWEN4_LOW_OR_OFF) or head_text.startswith(sys_prefix + LOW_EFFORT):
+            return None
+    is_qwen4_high = real_turn0_sys and _has_qwen4_header(head_text, sys_prefix, _QWEN4_HIGH_EFFORTS)
+
+    # 1. #458 Qwen3.8 opt-in effort_position="end": check trailing real special-token `<|im_start|>system\n...<|im_end|>`
+    # BEFORE Turn-0 so a trailing `low` turn blocks Turn-0 rewrite and a trailing `medium`/`xhigh` turn is spliced in place.
+    if start_id is not None and not is_qwen4_high:
+        last_end = len(ids) - 1
+        while last_end > first_end and ids[last_end] != end_id:
+            last_end -= 1
+        if last_end > first_end:
+            last_start = last_end - 1
+            while last_start > first_end and ids[last_start] != start_id:
+                last_start -= 1
+            if last_start > first_end and end_id not in ids[last_start + 1:last_end]:
+                tail_after = ids[last_end + 1:]
+                after_start = None
+                for idx, t in enumerate(tail_after):
+                    if t == start_id:
+                        after_start = idx
+                        break
+                if after_start is None:
+                    tail_ok = not tok.decode(tail_after).strip()
+                else:
+                    gap = tail_after[:after_start]
+                    rest = tail_after[after_start:]
+                    tail_ok = (
+                        not tok.decode(gap).strip()
+                        and tok.decode(rest[:16]).startswith(_IM_START + "assistant")
+                        and start_id not in rest[1:]
+                    )
+                if tail_ok:
+                    turn = ids[last_start:last_end]
+                    medium_effort = EFFORT_TEXT["medium"]
+                    max_turn_len = len(sys_prefix) + max(len(HIGH_EFFORT), len(LOW_EFFORT), len(medium_effort)) + 16
+                    if len(turn) <= max_turn_len:
+                        turn_text = tok.decode(turn)
+                        if turn_text == sys_prefix + LOW_EFFORT:
+                            return None
+                        if turn_text in (sys_prefix + medium_effort, sys_prefix + HIGH_EFFORT):
+                            src_effort = medium_effort if turn_text == sys_prefix + medium_effort else HIGH_EFFORT
+                            for pre in ("", "\n"):
+                                old = _encode_plain_safe(tok, pre + src_effort)
+                                if not old:
+                                    continue
+                                pos = _find_subseq(turn, old)
+                                if pos >= 0 and pos + len(old) == len(turn):
+                                    new = _encode_plain_safe(tok, pre + LOW_EFFORT)
+                                    if new is not None:
+                                        abs_pos = last_start + pos
+                                        return ids[:abs_pos] + new + ids[abs_pos + len(old):] + list(generated)
+                            return None
+
+    # 2. Turn-0 system message (Qwen3.8 full sentence, then Qwen4 native effort line).
+    if real_turn0_sys:
+        if HIGH_EFFORT in head_text:
+            old = _encode_plain_safe(tok, HIGH_EFFORT)
+            new = _encode_plain_safe(tok, LOW_EFFORT)
+            if old and new is not None:
+                pos = _find_subseq(head, old)
+                if pos >= 0:
+                    return ids[:pos] + new + ids[pos + len(old):] + list(generated)
+        if is_qwen4_high:
+            i_no_nl = i_with_nl = None
+            for idx in range(1, min(len(head), len(sys_prefix) + 1) + 1):
+                piece = tok.decode(head[:idx])
+                if piece == sys_no_nl:
+                    i_no_nl = idx
+                elif piece == sys_prefix:
+                    i_with_nl = idx
+                    break
+                elif len(piece) >= len(sys_prefix):
+                    break
+            for body in _QWEN4_HIGH_EFFORTS:
+                if not head_text.startswith(sys_prefix + body):
+                    continue
+                after_pos = len(sys_prefix) + len(body)
+                if after_pos < len(head_text) and head_text[after_pos] != "\n":
+                    continue
+                for pre, start_idx in (("\n", i_no_nl), ("", i_with_nl)):
+                    if start_idx is None:
+                        continue
+                    for suf in ("\n\n", "\n", ""):
+                        if suf and not head_text.startswith(suf, after_pos):
+                            continue
+                        old = _encode_plain_safe(tok, pre + body + suf)
+                        if not old:
+                            continue
+                        end_idx = start_idx + len(old)
+                        if head[start_idx:end_idx] == old:
+                            if suf or end_idx == len(head) or tok.decode(head[end_idx:end_idx + 1]).startswith("\n"):
+                                new = _encode_plain_safe(tok, pre + _QWEN4_LOW_EFFORT + suf)
+                                if new is not None:
+                                    return ids[:start_idx] + new + ids[end_idx:] + list(generated)
     return None
 
 
@@ -511,6 +689,27 @@ COALESCE_MIN_REQS = max(2, int(os.environ.get("STRATA_COALESCE_MIN_REQS") or 3))
 
 
 COALESCE_BURST_MS = max(10, int(os.environ.get("STRATA_COALESCE_BURST_MS") or 250))
+
+
+# Shared-prefix suffix coalescing (opt-in STRATA_COALESCE_SHARED_PREFIX=1): followers sharing >= 1024 prefix tokens
+# with the leader are budgeted against COALESCE_TOKENS by uncached suffix length instead of full prompt length.
+COALESCE_SHARED_PREFIX_MIN_LCP = 1024
+
+
+def _nonneg_int_env(name: str, default: int = 0) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(0, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+# Non-preemptive wave-capped shared-prefix coalescing (STRATA_COALESCE_WAVE_SIZE): 0 = disabled (unchanged);
+# >= 2 caps each shared-prefix coalesce wave to at most N requests (leader + N-1 followers) when the engine
+# advertises co_wave=1 and shared-prefix coalescing is enabled, emitting co_wait=1 / bounded no_preempt=1 across waves.
+COALESCE_WAVE_SIZE = _nonneg_int_env("STRATA_COALESCE_WAVE_SIZE", 0)
 
 
 STALL_CPU_EPS_S = 0.5       # CPU seconds the engine may use in the whole stall window and still count as frozen

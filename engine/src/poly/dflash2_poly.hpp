@@ -31,9 +31,30 @@ namespace strata::poly {
 class DFlash2Drafter {
 public:
     static constexpr int kMaxRows = 8;      ///< max block size (anchor + up to 7 mask rows)
+#if !defined(STRATA_GPU_SYCL)
+    static constexpr int kLandingRows = 16; ///< landing tap rows (covers M<=15 RO burst verify without D2H/H2D bounce)
+#else
+    static constexpr int kLandingRows = kMaxRows;
+#endif
     static constexpr int kMaxDrafts = 7;    ///< max drafted tokens per round
+#if defined(STRATA_GPU_METAL)
+    static constexpr int kMaxBatchSlots = 65;   ///< max independent per-sequence KV ring slots (slot 0 + lazy 1..64)
+#else
+    static constexpr int kMaxBatchSlots = 8;
+#endif
+    static constexpr int kMaxBatchReqs = 8;     ///< max simultaneous sequences per draft_batch() call
+    static constexpr int kBatchLandingRows = 32; ///< device tap landing rows for batch verify (sum of seq windows)
     static constexpr int kRing = 2064;      ///< KV ring slots per layer (2048 sliding window + 16 slack)
     static constexpr int kTopK = 16;        ///< candidate selector top-k
+
+    /// One sequence's request in a multi-sequence `draft_batch()` call.
+    struct BatchSlotReq {
+        int slot = 0;         ///< KV ring slot index in [0, kMaxBatchSlots)
+        int row_off = 0;      ///< starting row offset in batch_taps_dev (used when n_new > 0)
+        int n_new = 0;        ///< number of new accepted context rows to ingest [0..kMaxRows]
+        int64_t pos0 = 0;     ///< starting sequence position of those n_new rows (anchor pos = pos0 + n_new)
+        int32_t anchor = 0;   ///< anchor token ID for the new draft block
+    };
 
     enum class WeightQuant {
         kAuto = 0,   ///< default: respects STRATA_POLY_DF2_QUANT (bf16/q8_0/q4_0), else kQ8_0
@@ -111,7 +132,7 @@ public:
     bool bind_head(const void* head_w_dev, uint32_t head_type, int64_t head_rows,
                    const std::vector<int32_t>& draft_vocab, std::string& err, float head_scale = 1.0f);
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
     /// Optional: supply an externally owned 2-bit DraftHeadScreen table before `bind_head()` so Qwen4 avoids
     /// allocating a duplicate 151.6 MiB table when shared across drafters.
     void set_shared_screen_table(const void* tbl);
@@ -180,7 +201,212 @@ public:
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    /// One concurrent slot's request inside a batched Metal `draft_slots()` call.
+    struct SlotDraftItem {
+        int slot = 0;                ///< ring slot index in [0, n_slot_rings())
+        const float* taps = nullptr; ///< [n_new][n_taps * N] fp32 on device (may be null if n_new == 0)
+        int n_new = 0;               ///< new accepted context rows to ingest for this slot (0..kMaxRows)
+        int64_t pos0 = 0;            ///< start position of taps if n_new > 0, else anchor position s
+        int32_t anchor = 0;          ///< anchor token at position s = pos0 + n_new
+        int32_t* drafts = nullptr;   ///< output [ndraft] drafted tokens
+        float* probs = nullptr;      ///< output [ndraft] selector probabilities (may be null)
+    };
+
+    /// Lightweight per-slot private KV rings & batched multi-slot DFlash2 drafting (CUDA/HIP):
+    /// Shares all drafter weights, head, codebooks, and streams across slots while giving each slot its own
+    /// private KV ring (~10 MiB/slot on Qwen4 DFlash2).
+    struct BatchSlotItem {
+        int slot = 0;                     ///< KV ring slot index in [0, num_slot_rings())
+        const float* taps_dev = nullptr;  ///< optional per-slot device taps [n_new][n_taps * N] if !taps_in_batch
+        int n_new = 0;                    ///< committed rows for this slot in this round (0..kMaxRows, or >kMaxRows)
+        int64_t pos0 = 0;                 ///< position of first committed row (or anchor pos when n_new == 0)
+        int32_t anchor = 0;               ///< last committed token (anchor at pos0 + n_new)
+        int32_t* out_drafts = nullptr;    ///< receives kMaxDrafts entries (first nd populated, rest 0)
+        float* out_probs = nullptr;       ///< optional; receives kMaxDrafts probabilities
+        bool taps_in_batch = false;       ///< true when caller already gathered taps into batch_taps() at offset
+    };
+
+#if defined(STRATA_GPU_METAL)
+    /// Allocate contiguous multi-slot KV rings (`n_slots` in 1..16; slot 0 aliases the default ring).
+    bool init_slot_rings(int n_slots, std::string& err);
+    int n_slot_rings() const;
+    void reset_slot(int slot);
+    bool copy_slot_ring(int from_slot, int to_slot, std::string& err);
+    bool context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
+    /// Copy KV ring & epoch state from `from_slot` to `to_slot` (lazily allocating `to_slot` if > 0).
+    bool copy_slot(int from_slot, int to_slot, std::string& err);
+    /// Asynchronously enqueue `n` context rows into `slot`'s KV ring on `stream()` without syncing between slots
+    /// or touching shared `h_meta` (uses per-slot device epoch + `ctx_batch` chunking).
+    /// Call `flush_async()` once after enqueueing a wave; `context_wait()` / `draft_batch()` synchronizes before use.
+    bool context_slot_async(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
+    /// Submit queued async context work on `stream()` immediately without blocking the host.
+    void flush_async();
+    /// Single-sequence draft against `slot`'s KV ring (delegates to cached single-slot path when slot == 0).
+    bool draft_slot(int slot, const float* taps_dev, int n_new, int64_t pos0, int32_t anchor,
+                    int32_t* drafts, float* probs, std::string& err);
+    /// Lazily allocated [kBatchLandingRows][n_taps * N] device tap landing buffer for concurrent batch verify.
+    float* batch_landing(std::string& err);
+    int batch_landing_rows() const { return kBatchLandingRows; }
+    /// Single-sync batched draft across `n_reqs` (1..kMaxBatchReqs) distinct slots: ingests each slot's newly
+    /// accepted taps from `batch_taps_dev[req.row_off .. + req.n_new)` and drafts all `n_reqs` blocks together.
+    bool draft_batch(const float* batch_taps_dev, const BatchSlotReq* reqs, int n_reqs,
+                     int32_t* drafts_out, float* probs_out, int stride_drafts, std::string& err,
+                     int max_drafts_override = 0);
+    /// Single-sync batched mini-tree draft (M in [4, 6], max_width in [1, 2], max_branch_nodes <= 2)
+    /// across `n_reqs` (1..kMaxBatchReqs) distinct slots without mutating tree_mode().
+    bool draft_batch_mini_tree(const float* batch_taps_dev, const BatchSlotReq* reqs, int n_reqs,
+                               int tree_m, int max_width, float tree_temp, float depth_decay,
+                               int32_t* drafts_out, float* probs_out, int stride_drafts,
+                               int* counts_out, PolyTreeSpec* trees_out, std::string& err,
+                               int max_drafts_override = 0);
+    /// Launch async speculative batch Step A context commit on dedicated `commit_cs` stream once `ev_after`
+    /// fires, reading contiguous `batch_taps_dev[0..total_ctx-1]` directly into per-slot KV rings.
+    bool commit_batch_after(void* ev_after, const float* batch_taps_dev, const BatchSlotReq* reqs, int n_reqs,
+                            std::string& err);
+    /// Batched multi-slot context ingest + block forward + LM head + selector (reads all weights ONCE across `n_items` slots).
+    bool draft_slots(const SlotDraftItem* items, int n_items, int ndraft_req, std::string& err);
+    bool ensure_slot_rings(int, std::string& err) {
+        err = "dflash2_poly: ensure_slot_rings not implemented on Metal";
+        return false;
+    }
+    int num_slot_rings() const { return n_slot_rings(); }
+    void set_active_slot(int) {}
+    int active_slot() const { return 0; }
+    float* batch_taps(std::string& err) {
+        err = "dflash2_poly: batch_taps not implemented on Metal";
+        return nullptr;
+    }
+    bool can_draft_slots(const BatchSlotItem*, int) const { return false; }
+    bool draft_slots(const BatchSlotItem*, int, int, std::string& err) {
+        err = "dflash2_poly: BatchSlotItem draft_slots not implemented on Metal";
+        return false;
+    }
+#elif !defined(STRATA_GPU_SYCL)
+    bool init_slot_rings(int, std::string& err) { err = "dflash2_poly: multi-slot rings Metal-only"; return false; }
+    int n_slot_rings() const { return num_slot_rings(); }
+    bool copy_slot(int, int, std::string& err) {
+        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
+        return false;
+    }
+    bool context_slot_async(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {
+        return context_slot(slot, taps_dev, n, pos0, err);
+    }
+    void flush_async() {}
+    bool draft_slot(int, const float*, int, int64_t, int32_t, int32_t*, float*, std::string& err) {
+        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
+        return false;
+    }
+    float* batch_landing(std::string& err) {
+        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
+        return nullptr;
+    }
+    int batch_landing_rows() const { return kBatchLandingRows; }
+    bool draft_batch(const float*, const BatchSlotReq*, int, int32_t*, float*, int, std::string& err, int = 0) {
+        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
+        return false;
+    }
+    bool draft_batch_mini_tree(const float*, const BatchSlotReq*, int, int, int, float, float,
+                               int32_t*, float*, int, int*, PolyTreeSpec*, std::string& err, int = 0) {
+        err = "dflash2_poly: multi-slot batch mini-tree draft not implemented on this backend";
+        return false;
+    }
+    bool commit_batch_after(void*, const float*, const BatchSlotReq*, int, std::string& err) {
+        err = "dflash2_poly: multi-slot batch early commit not implemented on this backend";
+        return false;
+    }
+    bool draft_slots(const SlotDraftItem*, int, int, std::string& err) {
+        err = "dflash2_poly: SlotDraftItem draft_slots Metal-only";
+        return false;
+    }
+    bool ensure_slot_rings(int n_slots, std::string& err);
+    int num_slot_rings() const;
+    void set_active_slot(int slot);
+    int active_slot() const;
+    void reset_slot(int slot);
+    bool copy_slot_ring(int from_slot, int to_slot, std::string& err);
+    bool context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
+    float* batch_taps(std::string& err);
+    bool can_draft_slots(const BatchSlotItem* items, int n_items) const;
+    bool draft_slots(const BatchSlotItem* items, int n_items, int max_drafts, std::string& err);
+#else
+    bool init_slot_rings(int, std::string& err) { err = "dflash2_poly: multi-slot rings not implemented on SYCL"; return false; }
+    int n_slot_rings() const { return 1; }
+    bool copy_slot(int, int, std::string& err) {
+        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
+        return false;
+    }
+    bool context_slot_async(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {
+        return context_slot(slot, taps_dev, n, pos0, err);
+    }
+    void flush_async() {}
+    bool draft_slot(int, const float*, int, int64_t, int32_t, int32_t*, float*, std::string& err) {
+        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
+        return false;
+    }
+    float* batch_landing(std::string& err) {
+        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
+        return nullptr;
+    }
+    int batch_landing_rows() const { return kBatchLandingRows; }
+    bool draft_batch(const float*, const BatchSlotReq*, int, int32_t*, float*, int, std::string& err, int = 0) {
+        err = "dflash2_poly: multi-slot batch draft not implemented on this backend";
+        return false;
+    }
+    bool draft_batch_mini_tree(const float*, const BatchSlotReq*, int, int, int, float, float,
+                               int32_t*, float*, int, int*, PolyTreeSpec*, std::string& err, int = 0) {
+        err = "dflash2_poly: multi-slot batch mini-tree draft not implemented on this backend";
+        return false;
+    }
+    bool commit_batch_after(void*, const float*, const BatchSlotReq*, int, std::string& err) {
+        err = "dflash2_poly: multi-slot batch early commit not implemented on this backend";
+        return false;
+    }
+    bool draft_slots(const SlotDraftItem*, int, int, std::string& err) {
+        err = "dflash2_poly: draft_slots not implemented on SYCL";
+        return false;
+    }
+    bool ensure_slot_rings(int, std::string& err) {
+        err = "dflash2_poly: multi-slot rings not implemented on this backend";
+        return false;
+    }
+    int num_slot_rings() const { return 1; }
+    void set_active_slot(int) {}
+    int active_slot() const { return 0; }
+    void reset_slot(int slot) { if (slot == 0) reset(); }
+    bool copy_slot_ring(int, int, std::string& err) {
+        err = "dflash2_poly: copy_slot_ring not implemented on this backend";
+        return false;
+    }
+    bool context_slot(int slot, const float* taps_dev, int64_t n, int64_t pos0, std::string& err) {
+        return slot == 0 ? context(taps_dev, n, pos0, err) : false;
+    }
+    float* batch_taps(std::string& err) {
+        err = "dflash2_poly: batch_taps not implemented on this backend";
+        return nullptr;
+    }
+    bool can_draft_slots(const BatchSlotItem*, int) const { return false; }
+    bool draft_slots(const BatchSlotItem*, int, int, std::string& err) {
+        err = "dflash2_poly: draft_slots not implemented on this backend";
+        return false;
+    }
+#endif
+
+#if !defined(STRATA_GPU_SYCL)
+    /// Self-speculative 2nd-block extension (Wave 2A): immediately after a Block 1 draft at `pos_blk1` produced
+    /// `anchor_blk2 = drafts1[B-2]`, runs a captured Block 2 at `pos_blk2 = pos_blk1 + (B - 1)` attending over
+    /// real committed ring KV + Block 1's 70 KB speculative KV scratch (`spec_k`/`spec_v`, zero ring pollution!).
+    /// Writes up to `max_drafts()` additional tokens/probs (extending horizon from B=8 to B=15).
+    bool chain_supported() const;
+    bool draft_chain(int64_t pos_blk2, int32_t anchor_blk2, int32_t* drafts2, float* probs2, std::string& err);
+#else
+    bool chain_supported() const { return false; }
+    bool draft_chain(int64_t, int32_t, int32_t*, float*, std::string& err) {
+        err = "dflash2_poly: chain draft not implemented on this backend";
+        return false;
+    }
+#endif
+
+#if !defined(STRATA_GPU_METAL)
     /// Opt-in STRATA_POLY_MEGA_GRAPH=1 API: device metadata already written on GPU by verify-tail kernel;
     /// waits on `verify_ev` + any in-flight early commit on `stream()` and launches the captured mega draft graph
     /// with zero host round-trip. Call `draft_finish()` (or `draft_discard_inflight()`) afterwards.
@@ -223,7 +449,7 @@ public:
     WeightQuant weight_quant() const;
     const char* weight_quant_name() const;
     bool codebook_q4() const;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#if !defined(STRATA_GPU_METAL)
     bool head_screen() const;
 #else
     bool head_screen() const { return false; }
@@ -258,7 +484,9 @@ public:
     double ms_ctx = 0.0;
     double ms_capture = 0.0;
     double ms_head = 0.0;
+    double ms_batch_slots = 0.0;
     int64_t rounds = 0;
+    int64_t batch_slot_rounds = 0;
 
 private:
     struct Impl;
@@ -298,5 +526,17 @@ inline DFlash2DrawContext& dflash2_draw_context() noexcept {
     thread_local DFlash2DrawContext ctx;
     return ctx;
 }
+
+#if defined(STRATA_GPU_METAL)
+namespace metal_detail {
+/// Direct Metal dispatcher for `df2_select_mini_tree_batch_{bf16,q4}` (M in [4, 6], max_branch_nodes <= 2).
+void dispatch_df2_select_mini_tree_batch_test(
+    bool codebook_q4, const float* hsel, const float* topval, const int32_t* toptok,
+    const void* pred_cb, const void* succ_cb, const int32_t* anchor_meta,
+    int32_t* out_buf, PolyTreeSpec* out_trees, int n_reqs, int64_t vocab_size,
+    int rank, int nd, int tree_m, int max_width,
+    float out_mult, float softcap, float tree_temp, float depth_decay, void* stream);
+}  // namespace metal_detail
+#endif
 
 }  // namespace strata::poly

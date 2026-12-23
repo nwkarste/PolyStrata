@@ -1,8 +1,12 @@
 #include "strata/poly/vram_budget.hpp"
+#include "vram_kv_fallback.hpp"
 #include "vram_physical.hpp"
+#include "wddm_runtime_floor.hpp"
 
 #include <cstdio>
 #include <limits>
+#include <stdexcept>
+#include <thread>
 #include <vector>
 
 using namespace strata::poly;
@@ -774,6 +778,379 @@ void test_vpool_post_prompt_expert_cache_recovery_677() {
     CHECK(d_stale.grow_budget_bytes == 162 * MiB);
 }
 
+void test_kv_growth_fallback_low_vram_742() {
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = 256 * MiB;
+    cfg.wddm_floor_bytes = 512 * MiB;
+
+    // 1. --vram-pool holds all `more` bytes (132 MiB needed, 132 MiB already in pool -> ext_more == 0):
+    //    mapping already-allocated pool handles takes 0 new VRAM and must succeed even under tight WDDM DXGI.
+    VramBudgetSnapshot s_pool{};
+    s_pool.dxgi_valid = true;
+    s_pool.dxgi_budget_bytes = 3600 * MiB;
+    s_pool.dxgi_usage_bytes = 3520 * MiB;   // only 80 MiB below budget (< 256 MiB hard floor)
+    s_pool.cuda_free_bytes = 40 * MiB;      // below 64 MiB floor
+    s_pool.vpool_bytes = 0;                 // remaining pool after subtracting from_pool
+    const VramPressureDecision d_pool = evaluate_vram_budget(cfg, s_pool);
+    CHECK(!d_pool.can_cover_need);
+    CHECK(kv_growth_fallback_fits(cfg, s_pool, d_pool, 132 * MiB, 132 * MiB, /*pool_on=*/true));
+    // Partial pool coverage (ext_more = 44 MiB) still enforces DXGI/CUDA headroom and rejects when tight.
+    CHECK(!kv_growth_fallback_fits(cfg, s_pool, d_pool, 132 * MiB, 88 * MiB, /*pool_on=*/true));
+
+    // 2. Non-pool shrink_cache() just freed 300 MiB of experts, but WDDM DXGI usage lags by 300 MiB:
+    //    deducting pending_dxgi_reclaim_bytes allows the 88 MiB KV growth instead of false KvFull.
+    VramBudgetSnapshot s_lag{};
+    s_lag.dxgi_valid = true;
+    s_lag.dxgi_budget_bytes = 3600 * MiB;
+    s_lag.dxgi_usage_bytes = 3500 * MiB;    // raw DXGI stale: 3500 + 256 + 88 > 3600
+    s_lag.pending_dxgi_reclaim_bytes = 300 * MiB;  // effective usage = 3200; 3200 + 256 + 88 = 3544 <= 3600
+    s_lag.cuda_free_bytes = 380 * MiB;      // 380 >= 88 + 64
+    s_lag.extra_need_bytes = 88 * MiB;
+    const VramPressureDecision d_lag = evaluate_vram_budget(cfg, s_lag);
+    CHECK(!d_lag.can_cover_need);
+    CHECK(kv_growth_fallback_fits(cfg, s_lag, d_lag, 88 * MiB, 0, /*pool_on=*/false));
+
+    // 3. Genuine OOM (even after pending reclaim, effective DXGI exceeds budget): must still reject.
+    VramBudgetSnapshot s_oom = s_lag;
+    s_oom.pending_dxgi_reclaim_bytes = 50 * MiB;   // effective usage = 3450; 3450 + 256 + 88 > 3600
+    CHECK(!kv_growth_fallback_fits(cfg, s_oom, d_lag, 88 * MiB, 0, /*pool_on=*/false));
+}
+
+void test_max_vram_disabled_identical_758() {
+    VramBudgetConfig cfg{};
+    cfg.reserve_bytes = 1024 * MiB;
+    cfg.grow_reserve_bytes = 1024 * MiB;
+    cfg.max_vram_bytes = 0;
+
+    VramBudgetSnapshot snap{};
+    snap.cuda_free_bytes = 4096 * MiB;
+    snap.engine_used_bytes = 8192 * MiB;
+    snap.kv_step_bytes = 64 * MiB;
+
+    const VramPressureDecision grow = evaluate_vram_budget(cfg, snap);
+    CHECK(grow.action == VramPressureAction::GrowCache);
+    CHECK(grow.can_cover_need);
+    CHECK(grow.grow_budget_bytes == 2944 * MiB);
+
+    snap.extra_need_bytes = 3500 * MiB;
+    const VramPressureDecision shrink = evaluate_vram_budget(cfg, snap);
+    CHECK(shrink.action == VramPressureAction::ShrinkAndFree);
+    CHECK(!shrink.can_cover_need);
+    CHECK(shrink.shrink_target_bytes == 428 * MiB);
+
+    snap.extra_need_bytes = 0;
+    CHECK(reclaimable_cache_headroom_bytes(cfg, snap, 256 * MiB) == 2816 * MiB);
+}
+
+void test_max_vram_tighter_than_reserve_758() {
+    VramBudgetConfig cfg{};
+    cfg.reserve_bytes = 1024 * MiB;
+    cfg.grow_reserve_bytes = 1024 * MiB;
+    cfg.max_vram_bytes = 6144 * MiB;
+
+    VramBudgetSnapshot snap{};
+    snap.cuda_free_bytes = 6000 * MiB;
+    snap.engine_used_bytes = 5600 * MiB;
+    snap.kv_step_bytes = 64 * MiB;
+
+    const VramPressureDecision grow = evaluate_vram_budget(cfg, snap);
+    CHECK(grow.action == VramPressureAction::GrowCache);
+    CHECK(grow.can_cover_need);
+    CHECK(grow.grow_budget_bytes == 416 * MiB);
+
+    snap.engine_used_bytes = 6400 * MiB;
+    const VramPressureDecision shrink = evaluate_vram_budget(cfg, snap);
+    CHECK(shrink.action == VramPressureAction::ShrinkAndFree);
+    CHECK(!shrink.can_cover_need);
+    CHECK(shrink.shrink_target_bytes == 256 * MiB);
+}
+
+void test_reserve_tighter_than_max_vram_758() {
+    VramBudgetConfig cfg{};
+    cfg.reserve_bytes = 2048 * MiB;
+    cfg.grow_reserve_bytes = 2048 * MiB;
+    cfg.max_vram_bytes = 10240 * MiB;
+
+    VramBudgetSnapshot snap{};
+    snap.cuda_free_bytes = 2500 * MiB;
+    snap.engine_used_bytes = 4096 * MiB;
+    snap.kv_step_bytes = 64 * MiB;
+
+    const VramPressureDecision grow = evaluate_vram_budget(cfg, snap);
+    CHECK(grow.action == VramPressureAction::GrowCache);
+    CHECK(grow.grow_budget_bytes == 324 * MiB);
+
+    snap.extra_need_bytes = 1000 * MiB;
+    const VramPressureDecision shrink = evaluate_vram_budget(cfg, snap);
+    CHECK(shrink.action == VramPressureAction::ShrinkAndFree);
+    CHECK(shrink.shrink_target_bytes == 548 * MiB);
+}
+
+void test_mandatory_footprint_exceeds_max_vram_758() {
+    const MaxVramCacheCapResult over = clamp_cache_budget_to_max_vram(
+        3072 * MiB, 4096 * MiB, 3800 * MiB, 700 * MiB, 0);
+    CHECK(over.capped_cache_bytes == 0);
+    CHECK(over.mandatory_bytes == 4500 * MiB);
+    CHECK(over.clamped);
+    CHECK(over.mandatory_exceeds_cap);
+
+    const MaxVramCacheCapResult exact = clamp_cache_budget_to_max_vram(
+        1024 * MiB, 4096 * MiB, 3096 * MiB, 1000 * MiB, 0);
+    CHECK(exact.capped_cache_bytes == 0);
+    CHECK(exact.clamped);
+    CHECK(!exact.mandatory_exceeds_cap);
+
+    const MaxVramCacheCapResult sat = clamp_cache_budget_to_max_vram(
+        1024 * MiB, 8192 * MiB, std::numeric_limits<uint64_t>::max() - 100, 1000 * MiB, 0);
+    CHECK(sat.capped_cache_bytes == 0);
+    CHECK(sat.mandatory_bytes == std::numeric_limits<uint64_t>::max());
+    CHECK(sat.mandatory_exceeds_cap);
+
+    const MaxVramCacheCapResult pooled = clamp_cache_budget_to_max_vram(
+        2048 * MiB, 8192 * MiB, 8192 * MiB, 500 * MiB, 2692 * MiB);
+    CHECK(pooled.capped_cache_bytes == 2048 * MiB);
+    CHECK(!pooled.clamped);
+    CHECK(!pooled.mandatory_exceeds_cap);
+}
+
+void test_dynamic_kv_growth_and_vpool_max_vram_758() {
+    VramBudgetConfig cfg{};
+    cfg.reserve_bytes = 512 * MiB;
+    cfg.grow_reserve_bytes = 512 * MiB;
+    cfg.max_vram_bytes = 8192 * MiB;
+
+    VramBudgetSnapshot snap{};
+    snap.cuda_free_bytes = 4096 * MiB;
+    snap.engine_used_bytes = 8000 * MiB;
+    snap.extra_need_bytes = 320 * MiB;
+    snap.kv_step_bytes = 64 * MiB;
+
+    const VramPressureDecision d1 = evaluate_vram_budget(cfg, snap);
+    CHECK(d1.action == VramPressureAction::ShrinkAndFree);
+    CHECK(!d1.can_cover_need);
+    CHECK(d1.shrink_target_bytes == 128 * MiB);
+    CHECK(d1.vpool_release_bytes == 0);
+
+    VramBudgetSnapshot pool_snap{};
+    pool_snap.cuda_free_bytes = 4096 * MiB;
+    pool_snap.engine_used_bytes = 8192 * MiB;
+    pool_snap.vpool_bytes = 512 * MiB;
+    pool_snap.extra_need_bytes = 256 * MiB;
+    pool_snap.kv_step_bytes = 64 * MiB;
+
+    const VramPressureDecision d2 = evaluate_vram_budget(cfg, pool_snap);
+    CHECK(d2.can_cover_need);
+    CHECK(d2.action == VramPressureAction::GrowCache);
+    CHECK(d2.grow_budget_bytes == 384 * MiB);
+
+    pool_snap.extra_need_bytes = 600 * MiB;
+    const VramPressureDecision d3 = evaluate_vram_budget(cfg, pool_snap);
+    CHECK(d3.action == VramPressureAction::ShrinkAndFree);
+    CHECK(!d3.can_cover_need);
+    CHECK(d3.shrink_target_bytes == 88 * MiB);
+    CHECK(d3.vpool_release_bytes == 0);
+}
+
+void test_reclaimable_cache_headroom_max_vram_758() {
+    VramBudgetConfig cfg{};
+    cfg.reserve_bytes = 512 * MiB;
+    cfg.grow_reserve_bytes = 512 * MiB;
+    cfg.max_vram_bytes = 6144 * MiB;
+
+    VramBudgetSnapshot snap{};
+    snap.cuda_free_bytes = 6000 * MiB;
+    snap.engine_used_bytes = 5500 * MiB;
+    CHECK(reclaimable_cache_headroom_bytes(cfg, snap, 128 * MiB) == 516 * MiB);
+
+    snap.engine_used_bytes = 7000 * MiB;
+    CHECK(reclaimable_cache_headroom_bytes(cfg, snap, 128 * MiB) == 0);
+
+    snap.engine_used_bytes = 2000 * MiB;
+    snap.cuda_free_bytes = 900 * MiB;
+    CHECK(reclaimable_cache_headroom_bytes(cfg, snap, 128 * MiB) == 260 * MiB);
+}
+
+void test_parse_max_vram_mib_strict_758() {
+    int out = -1;
+    CHECK(parse_max_vram_mib("0", out) && out == 0);
+    CHECK(parse_max_vram_mib("8192", out) && out == 8192);
+    CHECK(max_vram_mib_to_bytes(8192) == 8192 * MiB);
+    CHECK(max_vram_mib_to_bytes(0) == 0);
+    CHECK(max_vram_mib_to_bytes(-1) == 0);
+
+    CHECK(!parse_max_vram_mib(nullptr, out));
+    CHECK(!parse_max_vram_mib("", out));
+    CHECK(!parse_max_vram_mib("-1", out));
+    CHECK(!parse_max_vram_mib("-8192", out));
+    CHECK(!parse_max_vram_mib("+8192", out));
+    CHECK(!parse_max_vram_mib(" 8192", out));
+    CHECK(!parse_max_vram_mib("8192mib", out));
+    CHECK(!parse_max_vram_mib("abc", out));
+    CHECK(!parse_max_vram_mib("99999999999999999999999", out));
+}
+
+void test_wddm_8gb_secondary_request_floor_guard() {
+    // Unclamped 8 GB WDDM solo (reserve=384 MiB): secondary requests must NOT halve keep/shrink to 192/96 MiB.
+    WddmRuntimeMarginInput solo{};
+    solo.wddm_small_gpu = true;
+    solo.reserve_mib = 384;
+    const WddmRuntimeMargins m_solo = compute_wddm_runtime_margins(solo);
+    CHECK(m_solo.keep_mib == 384);
+    CHECK(m_solo.shrink_mib == 256);
+
+    // Unclamped 8 GB WDDM --batch (reserve=512 MiB): hold 512 keep / 384 shrink floor (128 MiB deadband).
+    WddmRuntimeMarginInput batch = solo;
+    batch.batch_on = true;
+    batch.reserve_mib = 512;
+    const WddmRuntimeMargins m_batch = compute_wddm_runtime_margins(batch);
+    CHECK(m_batch.keep_mib == 512);
+    CHECK(m_batch.shrink_mib == 384);
+
+    // Cliff-clamped 8 GB WDDM (wddm_cliff_cap > 0, already well below raw DXGI budget): compact margin below cliff.
+    WddmRuntimeMarginInput cliff_solo = solo;
+    cliff_solo.wddm_cliff_cap = 5500 * MiB;
+    const WddmRuntimeMargins m_cliff_solo = compute_wddm_runtime_margins(cliff_solo);
+    CHECK(m_cliff_solo.keep_mib == 128);
+    CHECK(m_cliff_solo.shrink_mib == 96);
+
+    WddmRuntimeMarginInput cliff_batch = batch;
+    cliff_batch.wddm_cliff_cap = 5500 * MiB;
+    const WddmRuntimeMargins m_cliff_batch = compute_wddm_runtime_margins(cliff_batch);
+    CHECK(m_cliff_batch.keep_mib == 192);
+    CHECK(m_cliff_batch.shrink_mib == 128);
+
+    // Non-WDDM 8 GB card preserves existing half-reserve deadband (128 keep / 64 shrink).
+    WddmRuntimeMarginInput linux_8g{};
+    linux_8g.wddm_small_gpu = false;
+    linux_8g.reserve_mib = 256;
+    const WddmRuntimeMargins m_linux = compute_wddm_runtime_margins(linux_8g);
+    CHECK(m_linux.keep_mib == 128);
+    CHECK(m_linux.shrink_mib == 64);
+}
+
+void test_wait_with_periodic_kick() {
+    // 1. Fast path: already done -> 0 ticks, immediate return.
+    {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::atomic<bool> done{true};
+        int ticks = 0;
+        wait_with_periodic_kick(mtx, cv, done, std::chrono::milliseconds(2), [&]() -> KickTick {
+            ++ticks;
+            return KickTick::Continue;
+        });
+        CHECK(ticks == 0);
+    }
+
+    // 2. Slow path: ticks run outside mtx while waiting, then stop polling on KickTick::Done.
+    {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::atomic<bool> done{false};
+        std::atomic<int> ticks{0};
+        bool lock_free_in_tick = true;
+        std::thread producer([&] {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            while (ticks.load(std::memory_order_acquire) < 2 && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                done.store(true, std::memory_order_release);
+            }
+            cv.notify_all();
+        });
+        wait_with_periodic_kick(mtx, cv, done, std::chrono::milliseconds(2), [&]() -> KickTick {
+            std::unique_lock<std::mutex> probe(mtx, std::try_to_lock);
+            if (!probe.owns_lock()) lock_free_in_tick = false;
+            const int n = ticks.fetch_add(1, std::memory_order_acq_rel) + 1;
+            return n >= 2 ? KickTick::Done : KickTick::Continue;
+        });
+        producer.join();
+        CHECK(lock_free_in_tick);
+        CHECK(ticks.load() == 2);
+    }
+
+    // 3. Fault path: exception from on_tick aborts wait immediately with mtx unlocked.
+    {
+        std::mutex mtx;
+        std::condition_variable cv;
+        std::atomic<bool> done{false};
+        bool threw = false;
+        try {
+            wait_with_periodic_kick(mtx, cv, done, std::chrono::milliseconds(2), [&]() -> KickTick {
+                throw std::runtime_error("async gpu fault");
+            });
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+        std::unique_lock<std::mutex> check_unlocked(mtx, std::try_to_lock);
+        CHECK(check_unlocked.owns_lock());
+    }
+}
+
+void test_wddm_shared_guard_and_linux_uma_cap() {
+    // 1. Intentional shared_exp_slabs_ must be subtracted so STRATA_HIP_UMA_SHARED_EXPERTS=1
+    //    never triggers a self-destruct feedback loop evicting Dedicated VRAM experts (B6.1).
+    {
+        WddmSharedGuardInput in{};
+        in.shared_used_bytes = 11 * GiB;
+        in.intentional_shared_bytes = 10 * GiB;
+        in.have_os_mem = true;
+        in.os_total_phys_bytes = 32 * GiB;
+        in.os_avail_phys_bytes = 2 * GiB;
+        CHECK(compute_wddm_shared_guard_tax(in) == 0);  // 11 - 10 = 1 GiB <= 2 GiB baseline
+    }
+
+    // 2. Desktop OS RAM pressure without GPU Shared spill must not penalize Dedicated VRAM (M1.2).
+    {
+        WddmSharedGuardInput in{};
+        in.shared_used_bytes = 1536 * MiB;
+        in.intentional_shared_bytes = 0;
+        in.have_os_mem = true;
+        in.os_total_phys_bytes = 32 * GiB;
+        in.os_avail_phys_bytes = 1 * GiB;
+        CHECK(compute_wddm_shared_guard_tax(in) == 0);
+    }
+
+    // 3. Active WDDM Shared spill combines spill excess and OS floor shortfall via std::max, NOT += (M1.2).
+    {
+        WddmSharedGuardInput in{};
+        in.shared_used_bytes = 6 * GiB;  // 4 GiB over 2 GiB baseline
+        in.intentional_shared_bytes = 0;
+        in.have_os_mem = true;
+        in.os_total_phys_bytes = 32 * GiB;
+        in.os_avail_phys_bytes = 1536 * MiB;  // 1.5 GiB below 3 GiB floor
+        CHECK(compute_wddm_shared_guard_tax(in) == 4 * GiB);
+
+        // When OS shortfall exceeds spill excess during active spill, OS shortfall governs.
+        in.shared_used_bytes = 2560 * MiB;    // 512 MiB over baseline
+        in.os_avail_phys_bytes = 1 * GiB;     // 2 GiB below 3 GiB floor
+        CHECK(compute_wddm_shared_guard_tax(in) == 2 * GiB);
+    }
+
+    // 4. Linux AMD iGPU UMA cap preserves large BIOS dedicated VRAM carveouts (M9) while still
+    //    clamping GTT oversubscription on small-carveout APUs.
+    {
+        // 128 GiB APU with 96 GiB BIOS VRAM carveout (80 GiB free) + 32 GiB OS RAM (28 GiB avail):
+        // hip_free=90 GiB must NOT be clamped down to 25 GiB.
+        CHECK(compute_linux_hip_uma_free_cap(90 * GiB, 28 * GiB, 80 * GiB) == 90 * GiB);
+
+        // 64 GiB APU with 48 GiB BIOS VRAM carveout (40 GiB free) + 16 GiB OS RAM (12 GiB avail):
+        CHECK(compute_linux_hip_uma_free_cap(45 * GiB, 12 * GiB, 40 * GiB) == 45 * GiB);
+
+        // 32 GiB APU with 512 MiB carveout (256 MiB free), 20 GiB MemAvailable, 26 GiB GTT reported:
+        // os_headroom = min(3 GiB, 20/8=2.5 GiB) = 2.5 GiB -> safe_uma = 17.5 GiB + 256 MiB.
+        const uint64_t cap = compute_linux_hip_uma_free_cap(26 * GiB, 20 * GiB, 256 * MiB);
+        CHECK(cap == (20 * GiB - (20 * GiB) / 8 + 256 * MiB));
+
+        // MemAvailable == 0 leaves hip_free untouched.
+        CHECK(compute_linux_hip_uma_free_cap(40 * GiB, 0, 0) == 40 * GiB);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -794,6 +1171,17 @@ int main() {
     test_plan_vpool_resize_pre_unmap_and_bounded_reclaim();
     test_reclaimable_headroom_honors_grow_reserve_and_raw_dxgi();
     test_vpool_post_prompt_expert_cache_recovery_677();
+    test_kv_growth_fallback_low_vram_742();
+    test_max_vram_disabled_identical_758();
+    test_max_vram_tighter_than_reserve_758();
+    test_reserve_tighter_than_max_vram_758();
+    test_mandatory_footprint_exceeds_max_vram_758();
+    test_dynamic_kv_growth_and_vpool_max_vram_758();
+    test_reclaimable_cache_headroom_max_vram_758();
+    test_parse_max_vram_mib_strict_758();
+    test_wddm_8gb_secondary_request_floor_guard();
+    test_wait_with_periodic_kick();
+    test_wddm_shared_guard_and_linux_uma_cap();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

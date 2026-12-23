@@ -206,11 +206,14 @@ def engine_current(poly: bool = False, *, engine: str | None = None) -> bool:
 
 def source_digest() -> str:
     """What the engine is built from: every source file's path, size and modification time (src/, include/, metal/,
-    third_party/ggml, third_party/strata-ggml).  A git pull, an unzipped update or a local edit changes it; nothing else does."""
+    third_party/ggml, third_party/strata-ggml, third_party/xgrammar).  A git pull, an unzipped update or a local edit
+    changes it; nothing else does."""
     h = hashlib.sha256()
-    for d in ("src", "include", "metal", "third_party/ggml", "third_party/strata-ggml"):
+    for d in ("src", "include", "metal", "third_party/ggml", "third_party/strata-ggml", "third_party/xgrammar"):
         for f in sorted((ROOT / d).rglob("*")):
-            if f.is_file() and f.suffix in (".cpp", ".cu", ".h", ".hpp", ".mm", ".metal", ".inc", ".txt", ".cuh", ".py"):
+            if f.is_file() and f.suffix in (
+                ".cpp", ".cc", ".cu", ".h", ".hpp", ".mm", ".metal", ".inc", ".txt", ".cuh", ".py",
+            ):
                 st = f.stat()
                 h.update(f"{f.relative_to(ROOT).as_posix()}|{st.st_size}|{int(st.st_mtime)}\n".encode())
     return h.hexdigest()
@@ -529,7 +532,8 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
                 S.fail(f"model downloads disabled; missing complete file: {path}")
             path.parent.mkdir(parents=True, exist_ok=True)
             S.download(url, path)
-        S.verify_sha256(path, *S.shard_pin(fam, path.name))
+        pin = (d.get("sha256") or {}).get(path.name) or S.shard_pin(fam, path.name)
+        S.verify_sha256(path, *pin)
         return path
 
     S.step(5, f"{fam['title']} {model}")
@@ -566,7 +570,9 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
                 # (a tier of another family counts too: the GSQ-RCO builds' n-gram table is Unsloth's UD-Q6_K_XL /
                 #  UD-Q8_K_XL shard 2, and a tuple's own name matches at once when only its finish mark is there)
                 same_names = {k for k, v in fam["sha256"].items() if v == pin and k.endswith("00002-of-00002.gguf")}
-                other = [p for p in models_root.glob("qwen4-*/Qwen4-35B-A3B-*-00002-of-00002.gguf")
+                cands = list(models_root.glob("qwen4-*/Qwen4-35B-A3B-*-00002-of-00002.gguf"))
+                cands += list(models_root.glob("qwen4-gsq-swift-*/Swift-Qwen4-35B-A3B-*-00002-of-00002.gguf"))
+                other = [p for p in cands
                          if p.name != file.name
                          and ((p.name in same_names and (S.done(p) or S.whole_shard(p)))
                               or f"sha256 {pin[1]}" in (S.mark_text(p) or ""))]
@@ -692,7 +698,7 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     kv_eff = P.flag_value(cfg["args"], "--kv")
     kv_err = P.kv_header_error(headers, kv_eff)
     if kv_err:
-        prev_kv = P.flag_value(prev_list, "--kv")
+        prev_kv = P.normalize_poly_kv(P.flag_value(prev_list, "--kv"))
         if getattr(a, "poly_kv", None) is not None or prev_kv == kv_eff:
             S.fail(kv_err)
         P.strip_flag(cfg["args"], "--kv", takes_value=True)
