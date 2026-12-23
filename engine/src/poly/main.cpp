@@ -1498,11 +1498,6 @@ struct Session {
             dec_win_doff0 = r.guessed;
             dec_win_dacc0 = r.guessed_right;
         };
-        // Accounting instrumentation: tokens shown (r.produced) vs tokens fed into the conversation
-        // (kept.read).  A delta of 1 is the expected last token (shown and never fed); a larger delta
-        // means shown tokens leaked out of the parked sequence.
-        int64_t acct_read = 0;
-        const auto kept_read = [&](const int32_t* t, int64_t n) { kept.read(t, n); acct_read += n; };
         std::vector<int32_t> history = kept.seq();
         std::replace_if(history.begin(), history.end(), [](int32_t t) { return t < 0; }, pad);
         static const bool omni_tree_on = [] {
@@ -1740,7 +1735,7 @@ struct Session {
                             }, /*keep_logits=*/grammar != nullptr);
                             t = next_t;
                             engine.burst_keep(right + 1);
-                            kept_read(w, right + 1);
+                            kept.read(w, right + 1);
                             r.guessed += bt - 1;
                             r.guessed_right += right + (more ? 0 : 1);
                             if (right == bt - 1 && more) {
@@ -1835,7 +1830,7 @@ struct Session {
                             }, /*keep_logits=*/grammar != nullptr);
                             t = next_t;
                             engine.burst_keep(right + 1);
-                            kept_read(w, right + 1);
+                            kept.read(w, right + 1);
                             r.guessed += bt - 1;
                             r.guessed_right += right + (more ? 0 : 1);
                             if (right == bt - 1 && more) {
@@ -2169,7 +2164,7 @@ struct Session {
                     engine.clear_fused_draft();
                     if (step_card_picks) engine.eval_picks(grammar != nullptr);
                     engine.eval(&t, 1, true);
-                    kept_read(&t, 1);
+                    kept.read(&t, 1);
                     t = step_card_picks ? pick_picked_eval() : pick(engine.logits());
                     policy.observe(false, 1, 0, 0, count(1, 1));
                     if (lookup_aimd) aimd_win = most;
@@ -2378,7 +2373,7 @@ struct Session {
                             engine.clear_fused_draft();
                             if (step_card_picks) engine.eval_picks(grammar != nullptr);
                             engine.eval(&t, 1, true);
-                            kept_read(&t, 1);
+                            kept.read(&t, 1);
                             t = step_card_picks ? pick_picked_eval() : pick(engine.logits());
                             policy.observe(false, 1, 0, 0, count(1, 1));
                             fell_back_to_eval = true;
@@ -2452,7 +2447,7 @@ struct Session {
                     }
                     right = n_acc - 1;
                     engine.keep(n_acc, &cpath);
-                    kept_read(acc_toks, n_acc);
+                    kept.read(acc_toks, n_acc);
                 } else {
                     bool any_override = false;
                     t = step_card_picks ? pick_picked_row(0, any_override) : pick(engine.logits_of(0));
@@ -2460,11 +2455,11 @@ struct Session {
                         t = step_card_picks ? pick_picked_row(++right, any_override) : pick(engine.logits_of(++right));
                     engine.keep(right + 1);
                     if (any_override) engine.clear_fused_draft();
-                    kept_read(w, right + 1);
+                    kept.read(w, right + 1);
                 }
                 if (use_leviathan) {
                     engine.keep(right + 1);
-                    kept_read(w, right + 1);
+                    kept.read(w, right + 1);
                 }
                 flush_tokens();
                 r.guessed += use.t - 1;
@@ -2518,13 +2513,6 @@ struct Session {
                 }
             }
         }
-        // Accounting: shown (r.produced) vs fed (kept_read).  delta_prod_read of 1 is the expected last
-        // token (shown, never fed); larger means shown tokens leaked out of the parked sequence.
-        const int64_t acct_seq = (int64_t) kept.seq().size();
-        std::fprintf(stderr, "[acct] prompt=%lld produced=%lld read=%lld seq=%lld gen_in_seq=%lld delta_prod_read=%lld\n",
-                     (long long) n, (long long) r.produced, (long long) acct_read, (long long) acct_seq,
-                     (long long) (acct_seq - n), (long long) (r.produced - acct_read));
-        std::fflush(stderr);
         // Checkpoint the end of the answer so the parked conversation also holds the tokens this request
         // generated: without it a parked conversation is cut at the last checkpoint in the prompt, and the
         // next request can only resume from the prompt, re-reading the reply whole.

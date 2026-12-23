@@ -3511,10 +3511,6 @@ class StrataEngine:
                 if cand + 1 + n_tail <= len(ids) and tuple(ids[cand + 1:cand + 1 + n_tail]) == tail:
                     at = cand
                     break
-            else:
-                print(f"[turn_key] at={at} tail={tail} (no effort header within 3 turns)", flush=True)
-        else:
-            print(f"[turn_key] at={at} tail_len={len(tail)}", flush=True)
         return f" turn_at={at}" if at is not None else ""
 
     def prefix_key(self, sampling, ids=None) -> str:
@@ -12566,11 +12562,6 @@ class Service:
                 cache_key = ("qwen", self.model, id(self.template), tools_key,
                              _freeze_val(sorted(kw_no_agp.items())), effort)
                 self._tpl_cache_put(self._render_inc_cache, (n_msg, cache_key), (_freeze_val(filtered), prefix_to_store))
-                print(f"[effort-park] STORE n_msg={n_msg} effort={effort!r} prefix_len={len(prefix_to_store)} tail={tail[:40]!r} prefix_tail60={prefix_to_store[-60:]!r}", flush=True)
-            else:
-                print(f"[effort-park] SKIP n_msg={n_msg} effort={effort!r} last_m={type(last_m).__name__} num_sys={num_sys} preserve={preserve}", flush=True)
-        else:
-            print(f"[effort-park] SKIP-outer cache={self._render_inc_cache is not None} effort_inc_ok={effort_inc_ok} tail={bool(tail)} prefix_to_store={prefix_to_store is not None}", flush=True)
         return result
 
     @staticmethod

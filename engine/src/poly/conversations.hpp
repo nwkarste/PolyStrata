@@ -414,16 +414,6 @@ public:
             int64_t at = 0, same = 0;
             for (size_t i = 0; i < slots_.size(); ++i) {
                 const int64_t c = common(slots_[i].seq, ids), r = reach(i, c, n, allow_exact, !skip_live_trim);
-                std::fprintf(stderr, "[resume] slot %zu common=%lld reach=%lld marks=%zu end=%zu\n", i, (long long) c, (long long) r, slots_[i].marks.size(), (size_t) slots_[i].seq.size());
-                for (const auto& m : slots_[i].marks) std::fprintf(stderr, "[resume]   mark pos=%lld\n", (long long) m.pos);
-                if (c > 0 && c < (int64_t) slots_[i].seq.size() && c < n) {
-                    const int64_t a = std::max<int64_t>(c - 8, 0), b = std::min<int64_t>(std::min((int64_t) slots_[i].seq.size(), n), c + 8);
-                    std::fprintf(stderr, "[resume]   diverge@%lld stored=", (long long) c);
-                    for (int64_t p = a; p < b; ++p) std::fprintf(stderr, "%lld ", (long long) slots_[i].seq[(size_t) p]);
-                    std::fprintf(stderr, "new=");
-                    for (int64_t p = a; p < b; ++p) std::fprintf(stderr, "%lld ", (long long) ids[(size_t) p]);
-                    std::fprintf(stderr, "\n");
-                }
                 if (r > at || (r == at && i == cur_)) best = i, at = r, same = c;
             }
             // Pinned prefixes get the prompt further than any kept one (longest matching prefix wins; ties prefer
@@ -832,7 +822,6 @@ public:
     /// pass adds none.
     void turn_at(int64_t at) {
         std::lock_guard<std::recursive_mutex> lk(m_);
-        std::fprintf(stderr, "[turn_at] at=%lld marks_now=%zu\n", (long long) at, cur().marks.size());
         turn_ = at;
         cur().expected_turn = at > 0 ? at : -1;
         if (at > len(cur())) {
@@ -970,7 +959,6 @@ public:
             after_.push_back(p);
             while (after_.size() > (size_t) o_.checkpoints) {
                 const size_t d = drop_for_current(after_);
-                std::fprintf(stderr, "[inside] at=%lld n=%lld turn_=%lld drop after_[%zu]=%lld\n", (long long) at, (long long) n, (long long) turn_, d, (long long) after_[d]);
                 after_.erase(after_.begin() + (std::ptrdiff_t) d);
             }
         }
@@ -4011,7 +3999,6 @@ private:
             std::vector<int64_t> pos;
             for (const Checkpoint& m : s.marks) pos.push_back(m.pos);
             const size_t d = drop_for_current(pos);
-            std::fprintf(stderr, "[mark] at=%lld turn_=%lld drop pos[%zu]=%lld\n", (long long) at, (long long) turn_, d, (long long) pos[d]);
             s.marks.erase(s.marks.begin() + (std::ptrdiff_t) d);
         }
         return b;
